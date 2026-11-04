@@ -99,6 +99,10 @@ machine, and the file format, are in [the recipe docs](../recipes/recipes.md).
   settings page. Off, the machine brews as a stock Mara X — full pump, no
   weight cut-off — and the selected recipe is kept for when it goes back on.
 
+With the [motorised grinder](../grinder/grinder.md), the automation in
+`homeassistant/grinder-follows-recipe.yaml` sets the grinder to the selected
+recipe's grind.
+
 The recipe card below is where recipes are made.
 
 ### Topics

@@ -6,7 +6,7 @@ same shot you did.
 | Field | What the machine does with it |
 | --- | --- |
 | Name | Shown on the home tile and at the top of the brew page |
-| Grind | Shown on the tile and the brew page. The grinder is not connected, so this is guidance |
+| Grind | Shown on the tile and the brew page. With the [motorised grinder](#the-grinder), the grinder is set to it too; otherwise it is guidance |
 | Dose (g in) | Shown, and used for the ratio |
 | Yield (g out) | **The brew-by-weight target** |
 | Temperature (0 / I / II) | Shown. The Mara X switch is mechanical, so this is guidance |
@@ -94,6 +94,30 @@ rather than the recipe file.
 Nothing changes during a shot: commands are refused while the lever is up, and
 the switch snaps back if flipped mid-shot.
 
+### The grinder
+
+With the [motorised Eureka grinder](../grinder/grinder.md), selecting a recipe
+sets the grind too. A Home Assistant automation copies the recipe's `grind` to
+the grinder, and the grinder turns its knob the next time it runs. The brew
+page still shows the grind, so a glance at the dial confirms it.
+
+| Action | Grinder |
+| --- | --- |
+| Tapping a tile, **Use**, or the *Recipe* select, for a different recipe | Set to that recipe's grind |
+| Picking the recipe that is already selected | Unchanged, since the selection did not change |
+| Editing the grind of the selected recipe | Unchanged until the recipe is selected again |
+| *Recipe* select set to `(none)`, **Clear**, or deleting the selected recipe | Unchanged |
+| The machine restarting or reconnecting | Unchanged |
+
+The grinder can only follow a plain number on its dial: `5`, `5.5` or `5,5`.
+It is rounded to the grinder's steps of 0.5 and must lie between 0 and 100.
+Any other grind, such as `14 clicks`, leaves the grinder where it is and logs
+a `grinder_recipe` warning in Home Assistant; the brew page shows it as
+before. Keep every grind coarser than the point where the burrs touch.
+
+If the grinder is offline when the recipe changes, the change is lost. Set
+**Grind setting** in Home Assistant once it is back.
+
 ## Files
 
 Recipes live in `/recipes/*.csv` on the SD card, at most 24 of them. The file
@@ -120,7 +144,7 @@ point,30.0,6.0,ramp
 | Key | Value |
 | --- | --- |
 | `name` | Display name, up to 31 bytes. Defaults to the file name |
-| `grind` | Free text up to 15 bytes: `2.4`, `14 clicks`, even `2,4` |
+| `grind` | Free text up to 15 bytes: `2.4`, `14 clicks`, even `2,4`. The [grinder](#the-grinder) follows only a plain number |
 | `dose` | Grams in, 0–40 |
 | `yield` | Grams out, 1–150. Left out, the shot is not cut by weight |
 | `temp` | `0`, `I` or `II` (`1` and `2` work too) |

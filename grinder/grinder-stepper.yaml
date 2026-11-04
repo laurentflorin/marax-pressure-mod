@@ -1,0 +1,288 @@
+# Eureka Mignon Zero grind stepper: XIAO ESP32-C6 + TMC2209 (STEP/DIR mode, MS1+MS2 unconnected = 1/8 step)
+# Wiring: D0/GPIO0 STEP, D1/GPIO1 DIR, D2/GPIO2 EN, D3/GPIO21 homing sensor (optional)
+# Convention: positive motor steps = coarser. If "Grind setting" moves the wrong way,
+# change dir_pin to {number: GPIO1, inverted: true} (or swap the two wires of one motor coil).
+
+substitutions:
+  name: grinder-stepper
+  friendly_name: Grinder
+  plug_power_entity: sensor.eureka_mignon_power  # power sensor of the smart plug in Home Assistant
+  running_watts: "30"         # above this the grinder counts as running
+  dial_sign: "1"              # 1 if higher ARO numbers = coarser, -1 if higher numbers = finer
+  backlash_steps: "200"       # when going coarser: overshoot, then come back finer
+  normal_speed: "800"         # steps/s (1600 steps = one knob turn at 1/8 step)
+  home_speed: "400"
+  home_dial_value: "60"       # ARO dial reading where the homing sensor triggers
+  home_search_steps: "20000"  # max travel while homing (coarser direction)
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  on_boot:
+    priority: -100
+    then:
+      # Restore the last known position without moving the motor
+      - stepper.report_position:
+          id: grinder
+          position: !lambda 'return id(saved_steps);'
+      - stepper.set_target:
+          id: grinder
+          target: !lambda 'return id(saved_steps);'
+
+esp32:
+  board: esp32-c6-devkitc-1
+  variant: esp32c6
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+preferences:
+  flash_write_interval: 10s
+
+logger:
+
+api:
+  encryption:
+    key: !secret grinder_api_key
+
+ota:
+  - platform: esphome
+    password: !secret grinder_ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "Grinder Fallback"
+
+globals:
+  - id: saved_steps        # motor position, survives reboots
+    type: int
+    restore_value: true
+    initial_value: '0'
+  - id: target_dial        # requested ARO dial value
+    type: float
+    restore_value: true
+    initial_value: '10'
+
+stepper:
+  - platform: a4988        # TMC2209 in STEP/DIR mode is pin-compatible
+    id: grinder
+    step_pin: GPIO0
+    dir_pin: GPIO1
+    sleep_pin:
+      number: GPIO2
+      inverted: true       # TMC EN is active low; driver is switched off whenever idle
+    max_speed: ${normal_speed} steps/s
+    acceleration: 2000 steps/s^2
+    deceleration: 2000 steps/s^2
+
+switch:
+  # XIAO ESP32-C6 RF switch: GPIO3 low enables it, GPIO14 low selects the built-in antenna
+  - platform: gpio
+    pin: GPIO3
+    id: rf_switch_enable
+    restore_mode: ALWAYS_OFF
+    internal: true
+  - platform: gpio
+    pin: GPIO14
+    id: antenna_select
+    restore_mode: ALWAYS_OFF
+    internal: true
+  - platform: template
+    name: "Only adjust while running"
+    id: require_running
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    entity_category: config
+
+sensor:
+  - platform: homeassistant
+    id: plug_power
+    entity_id: ${plug_power_entity}
+    internal: true
+  - platform: template
+    name: "Grind position"
+    icon: mdi:dial
+    accuracy_decimals: 1
+    update_interval: 2s
+    lambda: 'return ${dial_sign} * id(grinder).current_position / id(steps_per_unit).state;'
+
+binary_sensor:
+  - platform: template
+    name: "Grinder running"
+    id: grinder_running
+    lambda: 'return id(plug_power).has_state() && id(plug_power).state > ${running_watts};'
+    filters:
+      - delayed_on: 500ms
+    on_press:
+      - script.execute: try_move
+    on_release:
+      # Grinder stopped: halt any move; it resumes the next time the grinder runs
+      - script.stop: move_to
+      - stepper.set_target:
+          id: grinder
+          target: !lambda 'return id(grinder).current_position;'
+      - globals.set:
+          id: saved_steps
+          value: !lambda 'return id(grinder).current_position;'
+  - platform: gpio         # optional homing sensor (active low)
+    name: "Grind home sensor"
+    id: home_sensor
+    entity_category: diagnostic
+    pin:
+      number: GPIO21
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+
+number:
+  - platform: template
+    name: "Grind setting"
+    id: grind_setting
+    icon: mdi:coffee
+    min_value: 0
+    max_value: 100
+    step: 0.5
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 10
+    set_action:
+      - globals.set:
+          id: target_dial
+          value: !lambda 'return x;'
+      - script.execute: try_move
+
+  - platform: template
+    name: "Steps per dial unit"
+    id: steps_per_unit
+    entity_category: config
+    min_value: 1
+    max_value: 5000
+    step: 0.1
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 160
+
+  - platform: template
+    name: "Calibrate: current dial reading"
+    id: calibrate_dial
+    entity_category: config
+    min_value: 0
+    max_value: 100
+    step: 0.5
+    mode: box
+    optimistic: true
+    set_action:
+      # Tell the ESP what the ARO dial shows right now (no movement)
+      - script.stop: move_to
+      - lambda: |-
+          int32_t pos = lroundf(${dial_sign} * x * id(steps_per_unit).state);
+          id(grinder).report_position(pos);
+          id(grinder).set_target(pos);
+          id(saved_steps) = pos;
+          id(target_dial) = x;
+      - number.set:
+          id: grind_setting
+          value: !lambda 'return x;'
+
+button:
+  - platform: template
+    name: "Home grind"
+    entity_category: config
+    on_press:
+      - script.execute: home
+  - platform: template
+    name: "Stop grind motor"
+    icon: mdi:stop
+    on_press:
+      - script.stop: move_to
+      - script.stop: home
+      - stepper.set_target:
+          id: grinder
+          target: !lambda 'return id(grinder).current_position;'
+
+script:
+  # Move to the requested setting now, or wait until the grinder runs
+  - id: try_move
+    mode: restart
+    then:
+      - if:
+          condition:
+            or:
+              - binary_sensor.is_on: grinder_running
+              - switch.is_off: require_running
+          then:
+            - script.execute:
+                id: move_to
+                goal_steps: !lambda 'return (int) lroundf(${dial_sign} * id(target_dial) * id(steps_per_unit).state);'
+          else:
+            - logger.log: "Grinder not running: the move waits until it starts"
+
+  # Always finish the move in the finer direction so backlash is taken up the same way
+  - id: move_to
+    mode: restart
+    parameters:
+      goal_steps: int
+    then:
+      - if:
+          condition:
+            lambda: 'return goal_steps > id(grinder).current_position;'
+          then:
+            - stepper.set_target:
+                id: grinder
+                target: !lambda 'return goal_steps + ${backlash_steps};'
+            - wait_until:
+                condition:
+                  lambda: 'return id(grinder).has_reached_target();'
+                timeout: 30s
+      - stepper.set_target:
+          id: grinder
+          target: !lambda 'return goal_steps;'
+      - wait_until:
+          condition:
+            lambda: 'return id(grinder).has_reached_target();'
+          timeout: 30s
+      - globals.set:
+          id: saved_steps
+          value: !lambda 'return id(grinder).current_position;'
+
+  # Optional: drive coarser until the homing sensor triggers
+  - id: home
+    mode: single
+    then:
+      - script.stop: move_to
+      - stepper.set_speed:
+          id: grinder
+          speed: ${home_speed} steps/s
+      - stepper.set_target:
+          id: grinder
+          target: !lambda 'return id(grinder).current_position + ${home_search_steps};'
+      - wait_until:
+          condition:
+            binary_sensor.is_on: home_sensor
+          timeout: 60s
+      - if:
+          condition:
+            binary_sensor.is_on: home_sensor
+          then:
+            - lambda: |-
+                int32_t pos = lroundf(${dial_sign} * ${home_dial_value} * id(steps_per_unit).state);
+                id(grinder).report_position(pos);
+                id(grinder).set_target(pos);
+                id(saved_steps) = pos;
+            - logger.log: "Homed"
+          else:
+            - stepper.set_target:
+                id: grinder
+                target: !lambda 'return id(grinder).current_position;'
+            - logger.log:
+                level: WARN
+                format: "Homing failed: sensor never triggered"
+      - stepper.set_speed:
+          id: grinder
+          speed: ${normal_speed} steps/s
+      - script.execute: try_move
