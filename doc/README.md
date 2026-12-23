@@ -10,6 +10,8 @@
 
 [Recipes](recipes/recipes.md)
 
+[Shot records](recipes/shots.md)
+
 [The motorised grinder](grinder/grinder.md)
 
 [Display changes for recipes](ui/recipes_display.md)

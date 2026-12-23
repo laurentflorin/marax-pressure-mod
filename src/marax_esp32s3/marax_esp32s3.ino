@@ -179,6 +179,10 @@ void publishRecipeState();
 #define mqtt_user ""
 #define mqtt_password ""
 
+// Where the clock comes from. Only the date and time in the shot records need
+// it. A router that serves NTP works too, and keeps the request in the house.
+#define ntp_server "pool.ntp.org"
+
 #define brewtemp_topic           "marax/sensor/brewtemp"
 #define steamtemp_topic          "marax/sensor/steamtemp"
 #define steamtargettemp_topic    "marax/sensor/steamtargettemp"
@@ -214,6 +218,13 @@ void publishRecipeState();
 // payloads without templates.
 #define recipe_mode_topic        "marax/recipe/mode"
 #define recipe_mode_set_topic    "marax/recipe/mode/set"
+// Shot records, see doc/recipes/shots.md. The card keeps every shot; the last
+// SHOT_PUBLISHED_COUNT are on the broker, one retained topic each.
+#define shot_list_topic          "marax/shot/list"
+#define shot_result_topic        "marax/shot/result"
+#define shot_body_prefix         "marax/shot/body/"
+#define shot_rating_prefix       "marax/shot/rating/"
+#define shot_rate_prefix         "marax/shot/rate/"
 // Published on the active topic, and offered by the select entity, when no
 // recipe is in charge. The brackets cannot occur in a file name, so it can
 // never collide with a real recipe.
@@ -454,6 +465,8 @@ int pendingRecipeModeTap = -1;
 // Shared read buffer for whole recipe files. A body is bounded by
 // what fits a single MQTT message, so nothing on the card is bigger than this.
 char sdTextBuffer[RECIPE_BODY_MAX_LEN];
+// The active recipe's file as loadRecipe() read it, for the shot records.
+char activeRecipeText[RECIPE_BODY_MAX_LEN] = "";
 
 // Kept here rather than up with the other MQTT globals because the struct
 // sizes its members with RECIPE_NAME_MAX_LEN, defined just above.
@@ -469,6 +482,7 @@ enum RecipeCommandKind
   RECIPE_CMD_DELETE,
   RECIPE_CMD_HOME,
   RECIPE_CMD_MODE,
+  RECIPE_CMD_RATE,      // a rating for a recorded shot
   RECIPE_CMD_TOO_LARGE  // recorded so the sender gets an answer either way
 };
 
@@ -478,9 +492,10 @@ struct PendingRecipeCommand
   char stem[RECIPE_NAME_MAX_LEN];
   char body[RECIPE_BODY_MAX_LEN];
   unsigned int bodyLength;
+  const char *resultTopic;  // where the sender looks for the answer
 };
 
-PendingRecipeCommand pendingRecipeCommand = { RECIPE_CMD_NONE, "", "", 0 };
+PendingRecipeCommand pendingRecipeCommand = { RECIPE_CMD_NONE, "", "", 0, recipe_result_topic };
 // Set whenever the recipe list, the active recipe, the home tiles or the
 // recipe mode change, so the retained topics are refreshed from the main loop
 // rather than from wherever the change happened to occur.
@@ -583,6 +598,87 @@ float shotLastSampleWeight = 0.0f;
 // check. Written to NVS when the lever comes down; 0 when there is nothing to
 // write.
 float shotTimeToRemember = 0.0f;
+
+// nunununununununununununununununununununununununununununununun
+// nunununununununununununu Shot records
+// nunununununununununununununununununununununununununununununun
+// Every shot by recipe is written to /shots/<number>.csv: the recipe as it was,
+// the pressure and weight curves, and what ended it. The format is described in
+// doc/recipes/shots.md. Nothing here may disturb a shot, so while the lever is
+// up a record only exists in memory, and it never reads the pressure sensor
+// itself: getPressure() advances its low-pass filter with every call, and the
+// pump control would see the difference.
+#define SHOT_DIR   "/shots"
+#define RATING_DIR "/ratings"
+#define SHOT_SAMPLE_INTERVAL_MS 200
+// Two minutes of samples. A longer shot keeps its first two.
+#define SHOT_MAX_SAMPLES 600
+// Pump running shorter than this is a flush or a slip of the hand, not a shot.
+#define SHOT_RECORD_MIN_MS 10000
+// How many shots are kept on the broker.
+#define SHOT_PUBLISHED_COUNT 20
+// Coffee only adds weight. A cup this much lighter after the shot was taken
+// off the scale before it settled.
+#define SHOT_CUP_TAKEN_G 2.0f
+
+struct ShotSample
+{
+  uint32_t ms;            // since the lever went up
+  uint16_t targetCbar;    // hundredths of a bar, 0 once the pump is off
+  uint16_t pressureCbar;
+  float grams;            // NAN without the scale
+};
+
+struct ShotRecord
+{
+  bool used;
+  bool pumpStopped;       // stop, stopMs, stopGrams and doubt are filled in
+  bool leverDown;         // leverMs is filled in
+  bool finished;          // no more samples; finalGrams is as good as it gets
+  bool settled;
+  bool truncated;
+  unsigned long startMs;  // millis() as the lever went up
+  uint32_t stopMs;
+  uint32_t leverMs;
+  float stopGrams;        // NAN without the scale
+  float finalGrams;       // NAN when it was not weighed
+  const char *stop;       // "weight", "time" or "lever"
+  const char *doubt;      // why the scale cannot be trusted, or NULL
+  int brewC;
+  int steamC;
+  char stem[RECIPE_NAME_MAX_LEN];
+  char recipe[RECIPE_BODY_MAX_LEN];
+  int sampleCount;
+  ShotSample samples[SHOT_MAX_SAMPLES];
+};
+
+// Two, so a lever that goes up again before the last shot has settled or been
+// written does not cost that shot its record.
+ShotRecord shotRecords[2];
+// The shot being recorded, NULL when the last lever pull was not one to record.
+ShotRecord *currentShot = NULL;
+unsigned long lastShotSampleMs = 0;
+// What getPressure() last returned.
+float lastPressureBar = 0.0f;
+
+// The newest shot number on the card, 0 when there is none. Kept in NVS as
+// well, so a number is not used again after its file was deleted.
+uint32_t lastShotId = 0;
+
+struct PublishedShot
+{
+  uint32_t id;
+  bool bodyDue;
+  bool ratingDue;
+};
+
+// The shots on the broker, newest first.
+PublishedShot publishedShots[SHOT_PUBLISHED_COUNT];
+int publishedShotCount = 0;
+bool shotListDue = false;
+// Shots from this number up to the oldest published one still have topics to be
+// cleared off the broker. 0 when there are none.
+uint32_t shotClearFrom = 0;
 
 // nunununununununununununununununununununununununununununununun
 // nunununununununununununu LowPassFilterStuff
@@ -976,6 +1072,8 @@ void setup()
   Serial.println("[DEBUG] Starting WiFi...");
   WiFi.setHostname("MaraXController");
   WiFi.begin(wifi_ssid, wifi_password);
+  // Asks in the background, and keeps asking until the network is there.
+  configTime(0, 0, ntp_server);
   unsigned long wifiStartTime = millis();
   while (WiFi.status() != WL_CONNECTED && (millis() - wifiStartTime < 10000))
   {
@@ -1013,7 +1111,13 @@ void setup()
     if (!SD.exists("/logs"))
       SD.mkdir("/logs");
 
+    if (!SD.exists(SHOT_DIR))
+      SD.mkdir(SHOT_DIR);
+    if (!SD.exists(RATING_DIR))
+      SD.mkdir(RATING_DIR);
+
     ensureBrewLogHeader();
+    loadShotIndex();
 
     scanRecipes();
     lastRecipeScanMs = millis();
@@ -1078,6 +1182,8 @@ void loop()
 
   liveData();
   pressureProfile();
+  shotRecordSample();
+  serviceShotRecords();
   tryReconnectScale();
 
   refresh_timer = millis();
@@ -1103,6 +1209,7 @@ void callbackfun(char *topic, byte *payload, unsigned int length)
 
   RecipeCommandKind kind = RECIPE_CMD_NONE;
   const char *stem = NULL;
+  const char *resultTopic = recipe_result_topic;
 
   if (strcmp(topic, recipe_select_topic) == 0)
   {
@@ -1126,11 +1233,18 @@ void callbackfun(char *topic, byte *payload, unsigned int length)
     kind = RECIPE_CMD_DELETE;
     stem = topic + strlen(recipe_delete_prefix);
   }
+  else if (strncmp(topic, shot_rate_prefix, strlen(shot_rate_prefix)) == 0)
+  {
+    kind = RECIPE_CMD_RATE;
+    stem = topic + strlen(shot_rate_prefix);
+    resultTopic = shot_result_topic;
+  }
   else
   {
     return;
   }
 
+  pendingRecipeCommand.resultTopic = resultTopic;
   if (length >= sizeof(pendingRecipeCommand.body))
   {
     pendingRecipeCommand.kind = RECIPE_CMD_TOO_LARGE;
@@ -1933,6 +2047,7 @@ bool loadRecipe(const char *stem)
   }
 
   activeRecipe = recipeScratch;
+  strcpy(activeRecipeText, sdTextBuffer);  // the same size, and read whole
 
   Serial.print("[RECIPE] Loaded '"); Serial.print(activeRecipe.name);
   Serial.print("' — "); Serial.print(profilePointCount);
@@ -2414,10 +2529,11 @@ void startPendingObservation(float flowAtStop, float pressAtStop)
   pendingBrewTimeS = (int)((now - activeBrewingStart) / 1000);
 }
 
-void finalizePendingObservation(float finalWeight)
+void finalizePendingObservation(float finalWeight, bool settled)
 {
   pendingObservation = false;
   shotObserved = true;
+  shotRecordFinish(finalWeight, settled);
 
   float extraWeight = finalWeight - pendingWeightAtStop;
 
@@ -2496,6 +2612,368 @@ void saveBrewLog(float finalWeight, int brewTimeS, float flow, float pres, float
   f.print(",");
   f.println(extra, 4);
   f.close();
+}
+
+// Whether the scale has a weight to offer right now.
+static bool scaleHasWeight()
+{
+  return scaleConnected && lastWeightTime > 0;
+}
+
+// Written and out of the way as soon as the lever is down.
+static bool shotRecordReady(const ShotRecord &record)
+{
+  return record.used && record.finished && record.leverDown;
+}
+
+// The lever went up.
+void shotRecordStart()
+{
+  ShotRecord *previous = currentShot;
+  currentShot = NULL;
+
+  // Up again before the last shot settled: it goes without a final weight.
+  if (previous != NULL && previous->used)
+  {
+    previous->finished = true;
+  }
+  if (!recipeInCharge())
+  {
+    return;
+  }
+
+  ShotRecord *record = !shotRecords[0].used ? &shotRecords[0] : &shotRecords[1];
+  if (record->used)
+  {
+    // Neither has been written yet. The older one goes.
+    record = (long)(shotRecords[0].startMs - shotRecords[1].startMs) < 0 ? &shotRecords[0] : &shotRecords[1];
+    Serial.println("[SHOT] Record dropped — the lever went up again before it was written");
+  }
+
+  record->used = true;
+  record->pumpStopped = false;
+  record->leverDown = false;
+  record->finished = false;
+  record->settled = false;
+  record->truncated = false;
+  record->startMs = activeBrewingStart;
+  record->stopMs = 0;
+  record->leverMs = 0;
+  record->stopGrams = NAN;
+  record->finalGrams = NAN;
+  record->stop = NULL;
+  record->doubt = NULL;
+  record->brewC = brewTemp;
+  record->steamC = steamTemp;
+  strcpy(record->stem, activeRecipe.stem);
+  strcpy(record->recipe, activeRecipeText);
+  record->sampleCount = 0;
+  currentShot = record;
+}
+
+// One point of the curves every SHOT_SAMPLE_INTERVAL_MS, from the lever going
+// up until the weight has settled. Memory only.
+void shotRecordSample()
+{
+  if (currentShot == NULL || !currentShot->used || currentShot->finished)
+  {
+    return;
+  }
+
+  unsigned long now = millis();
+  if (currentShot->sampleCount > 0 && now - lastShotSampleMs < SHOT_SAMPLE_INTERVAL_MS)
+  {
+    return;
+  }
+  lastShotSampleMs = now;
+
+  if (currentShot->sampleCount >= SHOT_MAX_SAMPLES)
+  {
+    currentShot->truncated = true;
+    return;
+  }
+
+  ShotSample &sample = currentShot->samples[currentShot->sampleCount++];
+  sample.ms = now - currentShot->startMs;
+  float target = currentShot->pumpStopped ? 0.0f : profileTargetPressureAt(sample.ms / 1000.0f);
+  sample.targetCbar = (uint16_t)(target * 100.0f + 0.5f);
+  sample.pressureCbar = (uint16_t)(lastPressureBar * 100.0f + 0.5f);
+  sample.grams = scaleHasWeight() ? currentWeight : NAN;
+}
+
+// The pump went off, for the reason given. Only the first one counts: lowering
+// the lever after a cut-off did not stop the shot.
+void shotRecordStop(const char *reason)
+{
+  if (currentShot == NULL || !currentShot->used || currentShot->pumpStopped)
+  {
+    return;
+  }
+
+  currentShot->pumpStopped = true;
+  currentShot->stop = reason;
+  currentShot->stopMs = millis() - currentShot->startMs;
+  currentShot->stopGrams = scaleHasWeight() ? currentWeight : NAN;
+  currentShot->doubt = shotTimeDoubt;
+  if (shotTimeDoubt == NULL && !scaleHasWeight())
+  {
+    currentShot->doubt = "the scale dropped out during the shot";
+  }
+}
+
+// The cup has settled, or was given up on.
+void shotRecordFinish(float finalWeight, bool settled)
+{
+  if (currentShot == NULL || !currentShot->used || !currentShot->pumpStopped || currentShot->finished)
+  {
+    return;
+  }
+
+  currentShot->finished = true;
+  currentShot->settled = settled;
+  if (scaleHasWeight() && !isnan(currentShot->stopGrams) &&
+      finalWeight > currentShot->stopGrams - SHOT_CUP_TAKEN_G)
+  {
+    currentShot->finalGrams = finalWeight;
+  }
+}
+
+// The lever came down. Runs after brewTimer(false), which has started weighing
+// the cup if there is anything to weigh it with.
+void shotRecordLeverDown()
+{
+  if (currentShot == NULL || !currentShot->used)
+  {
+    return;
+  }
+
+  shotRecordStop("lever");
+  currentShot->leverDown = true;
+  currentShot->leverMs = millis() - currentShot->startMs;
+
+  if (currentShot->stopMs < SHOT_RECORD_MIN_MS)
+  {
+    currentShot->used = false;
+    currentShot = NULL;
+    return;
+  }
+  if (!pendingObservation)
+  {
+    currentShot->finished = true;
+  }
+}
+
+static void shotFilePath(const char *directory, uint32_t id, char *out, size_t outLen)
+{
+  snprintf(out, outLen, "%s/%06lu.csv", directory, (unsigned long)id);
+}
+
+// UTC seconds, 0 while the clock has not been set.
+static uint32_t clockSeconds()
+{
+  time_t now = time(NULL);
+  return now > 1700000000 ? (uint32_t)now : 0;
+}
+
+// Writes a record to the file it is numbered for. False when the card did not
+// take all of it.
+static bool writeShotRecord(const char *path, uint32_t id, const ShotRecord &record)
+{
+  File f = SD.open(path, FILE_WRITE);
+  if (!f)
+  {
+    return false;
+  }
+
+  bool ok = true;
+  char line[96];
+  auto put = [&f, &ok](const char *text) {
+    ok = f.print(text) == strlen(text) && ok;
+  };
+
+  snprintf(line, sizeof(line), "# marax shot v1\nid,%06lu\n", (unsigned long)id);
+  put(line);
+  // Worked out now rather than as the lever went up, so a clock that was set
+  // during the shot still dates it.
+  uint32_t clock = clockSeconds();
+  if (clock > 0)
+  {
+    snprintf(line, sizeof(line), "start,%lu\n",
+             (unsigned long)(clock - (millis() - record.startMs) / 1000));
+    put(line);
+  }
+  snprintf(line, sizeof(line), "recipe,%s\nstop,%s\n", record.stem, record.stop);
+  put(line);
+  snprintf(line, sizeof(line), "stop_s,%.1f\n", record.stopMs / 1000.0f);
+  put(line);
+  if (!isnan(record.stopGrams))
+  {
+    snprintf(line, sizeof(line), "stop_g,%.2f\n", record.stopGrams);
+    put(line);
+  }
+  snprintf(line, sizeof(line), "lever_s,%.1f\n", record.leverMs / 1000.0f);
+  put(line);
+  if (!isnan(record.finalGrams))
+  {
+    snprintf(line, sizeof(line), "final_g,%.2f\n%s", record.finalGrams,
+             record.settled ? "" : "settled,0\n");
+    put(line);
+  }
+  snprintf(line, sizeof(line), "scale,%s\n", record.doubt == NULL ? "ok" : record.doubt);
+  put(line);
+  snprintf(line, sizeof(line), "brew_c,%d\nsteam_c,%d\n%s", record.brewC, record.steamC,
+           record.truncated ? "truncated,1\n" : "");
+  put(line);
+
+  // The recipe as it was, so a later edit cannot change what this shot used.
+  char recipeLine[RECIPE_LINE_MAX_LEN + 4];
+  for (const char *cursor = record.recipe; *cursor != '\0';)
+  {
+    size_t n = strcspn(cursor, "\r\n");
+    if (n > 0)
+    {
+      snprintf(recipeLine, sizeof(recipeLine), "r,%.*s\n", (int)n, cursor);
+      put(recipeLine);
+    }
+    cursor += n;
+    cursor += strspn(cursor, "\r\n");
+  }
+
+  for (int i = 0; i < record.sampleCount; i++)
+  {
+    const ShotSample &sample = record.samples[i];
+    int n = snprintf(line, sizeof(line), "s,%.2f,%.2f,%.2f,", sample.ms / 1000.0f,
+                     sample.targetCbar / 100.0f, sample.pressureCbar / 100.0f);
+    if (!isnan(sample.grams))
+    {
+      n += snprintf(line + n, sizeof(line) - n, "%.2f", sample.grams);
+    }
+    snprintf(line + n, sizeof(line) - n, "\n");
+    put(line);
+  }
+  f.close();
+  return ok;
+}
+
+// Puts a new shot at the head of the published ones. The one that falls off
+// the end has its topics cleared.
+static void addPublishedShot(uint32_t id)
+{
+  if (publishedShotCount == SHOT_PUBLISHED_COUNT)
+  {
+    uint32_t dropped = publishedShots[SHOT_PUBLISHED_COUNT - 1].id;
+    if (shotClearFrom == 0 || dropped < shotClearFrom)
+    {
+      shotClearFrom = dropped;
+    }
+    publishedShotCount--;
+  }
+  for (int i = publishedShotCount; i > 0; i--)
+  {
+    publishedShots[i] = publishedShots[i - 1];
+  }
+  publishedShots[0] = { id, true, false };
+  publishedShotCount++;
+  shotListDue = true;
+}
+
+static void saveShotRecord(ShotRecord &record)
+{
+  // Whatever happens below, the memory is free for the next shot.
+  record.used = false;
+  if (!sdReady)
+  {
+    Serial.println("[SHOT] No SD card — shot not recorded");
+    return;
+  }
+
+  unsigned long startedMs = millis();
+  uint32_t id = lastShotId + 1;
+  char path[MAX_PATH_LEN];
+  shotFilePath(SHOT_DIR, id, path, sizeof(path));
+  if (!writeShotRecord(path, id, record))
+  {
+    SD.remove(path);
+    Serial.print("[SHOT] Could not write "); Serial.println(path);
+    return;
+  }
+
+  lastShotId = id;
+  preferences.putUInt("shot_seq", id);
+  addPublishedShot(id);
+  Serial.print("[SHOT] Recorded "); Serial.print(path);
+  Serial.print(" in "); Serial.print(millis() - startedMs); Serial.println(" ms");
+}
+
+// Everything about shot records that touches the card or the network. One file
+// per pass, and nothing at all while the lever is up.
+void serviceShotRecords()
+{
+  if (brewActive || readRawBrewSwitchOn())
+  {
+    return;
+  }
+
+  ShotRecord *ready = NULL;
+  for (ShotRecord &record : shotRecords)
+  {
+    // The older of two first, so the numbers follow the shots.
+    if (shotRecordReady(record) &&
+        (ready == NULL || (long)(record.startMs - ready->startMs) < 0))
+    {
+      ready = &record;
+    }
+  }
+  if (ready != NULL)
+  {
+    saveShotRecord(*ready);
+    return;
+  }
+
+#ifndef DISABLE_WIFI_MQTT
+  if (mqttClient.connected())
+  {
+    publishNextShot();
+  }
+#endif
+}
+
+// Finds out where the numbering stands and which shots belong on the broker.
+void loadShotIndex()
+{
+  char path[MAX_PATH_LEN];
+  lastShotId = preferences.getUInt("shot_seq", 0);
+
+  // The next number is already taken when the controller or its flash was
+  // replaced. Only then is it worth reading the whole directory.
+  shotFilePath(SHOT_DIR, lastShotId + 1, path, sizeof(path));
+  if (SD.exists(path))
+  {
+    File dir = SD.open(SHOT_DIR);
+    for (String name = dir.getNextFileName(); name.length() > 0; name = dir.getNextFileName())
+    {
+      uint32_t id = strtoul(name.c_str() + name.lastIndexOf('/') + 1, NULL, 10);
+      if (id > lastShotId)
+      {
+        lastShotId = id;
+      }
+    }
+    dir.close();
+  }
+
+  // Deleted files leave gaps, so look a little further back than needed.
+  publishedShotCount = 0;
+  for (uint32_t back = 0; back < 3 * SHOT_PUBLISHED_COUNT && back < lastShotId &&
+                          publishedShotCount < SHOT_PUBLISHED_COUNT; back++)
+  {
+    uint32_t id = lastShotId - back;
+    shotFilePath(SHOT_DIR, id, path, sizeof(path));
+    if (SD.exists(path))
+    {
+      publishedShots[publishedShotCount++] = { id, false, false };
+    }
+  }
+  Serial.print("[SHOT] Last recorded shot: "); Serial.println(lastShotId);
 }
 
 void updateScaleConnectionUi()
@@ -2990,6 +3468,169 @@ static void processRecipeCommand()
   }
 }
 
+// Everything goes out again after a (re)connect: shots pulled without Wi-Fi are
+// not on the broker yet, and it may have lost what it had.
+void publishAllShots()
+{
+  for (int i = 0; i < publishedShotCount; i++)
+  {
+    publishedShots[i].bodyDue = true;
+    publishedShots[i].ratingDue = true;
+  }
+  shotListDue = true;
+
+  // Shots that fell off the list while there was no connection.
+  if (publishedShotCount > 0)
+  {
+    uint32_t oldest = publishedShots[publishedShotCount - 1].id;
+    uint32_t from = oldest > SHOT_PUBLISHED_COUNT ? oldest - SHOT_PUBLISHED_COUNT : 1;
+    if (shotClearFrom == 0 || from < shotClearFrom)
+    {
+      shotClearFrom = from;
+    }
+  }
+}
+
+// Publishes one file, retained, whatever its size: a shot is several times
+// larger than the MQTT buffer, so it is streamed past it. The file is read
+// first, because a message cannot be taken back once its length has been sent.
+static void publishShotFile(const char *directory, const char *topicPrefix, uint32_t id)
+{
+  char path[MAX_PATH_LEN];
+  shotFilePath(directory, id, path, sizeof(path));
+  if (!SD.exists(path))
+  {
+    return;  // most shots have no rating
+  }
+
+  File f = SD.open(path);
+  if (!f)
+  {
+    return;
+  }
+  size_t size = f.size();
+  uint8_t *body = size > 0 ? (uint8_t *)malloc(size) : NULL;
+  bool complete = body != NULL && f.read(body, size) == size;
+  f.close();
+  if (!complete)
+  {
+    free(body);
+    Serial.print("[MQTT] Not publishing "); Serial.print(path); Serial.println(" — unreadable or empty");
+    return;
+  }
+
+  char topic[48];
+  snprintf(topic, sizeof(topic), "%s%06lu", topicPrefix, (unsigned long)id);
+  bool sent = mqttClient.beginPublish(topic, size, true) &&
+              mqttClient.write(body, size) == size;
+  free(body);
+  if (sent)
+  {
+    mqttClient.endPublish();
+    return;
+  }
+
+  // The broker is still waiting for the rest of the message and would take
+  // whatever comes next for it. Only a new connection gets out of that.
+  Serial.print("[MQTT] "); Serial.print(topic); Serial.println(" broke off — reconnecting");
+  mqttClient.disconnect();
+}
+
+// Sends at most one file, or clears the topics of one old shot.
+void publishNextShot()
+{
+  for (int i = 0; i < publishedShotCount; i++)
+  {
+    PublishedShot &shot = publishedShots[i];
+    if (shot.bodyDue)
+    {
+      shot.bodyDue = false;
+      publishShotFile(SHOT_DIR, shot_body_prefix, shot.id);
+      return;
+    }
+    if (shot.ratingDue)
+    {
+      shot.ratingDue = false;
+      publishShotFile(RATING_DIR, shot_rating_prefix, shot.id);
+      return;
+    }
+  }
+
+  // After the shots themselves, so nothing is listed before it can be read.
+  if (shotListDue)
+  {
+    char list[SHOT_PUBLISHED_COUNT * 11 + 1] = "";
+    size_t n = 0;
+    for (int i = 0; i < publishedShotCount; i++)
+    {
+      n += snprintf(list + n, sizeof(list) - n, "%s%06lu", i > 0 ? "," : "",
+                    (unsigned long)publishedShots[i].id);
+    }
+    shotListDue = !mqttClient.publish(shot_list_topic, list, true);
+    return;
+  }
+
+  if (shotClearFrom > 0)
+  {
+    if (publishedShotCount == 0 || shotClearFrom >= publishedShots[publishedShotCount - 1].id)
+    {
+      shotClearFrom = 0;
+      return;
+    }
+    char topic[48];
+    snprintf(topic, sizeof(topic), shot_body_prefix "%06lu", (unsigned long)shotClearFrom);
+    mqttClient.publish(topic, "", true);
+    snprintf(topic, sizeof(topic), shot_rating_prefix "%06lu", (unsigned long)shotClearFrom);
+    mqttClient.publish(topic, "", true);
+    shotClearFrom++;
+  }
+}
+
+// Stores the rating waiting in pendingRecipeCommand next to its shot, which is
+// left as it was measured. The text is for the card to read; all that matters
+// here is that it belongs to a shot.
+static void saveShotRating()
+{
+  const char *digits = pendingRecipeCommand.stem;
+  size_t length = strlen(digits);
+  uint32_t id = 0;
+  if (length > 0 && length <= 9 && strspn(digits, "0123456789") == length)
+  {
+    id = strtoul(digits, NULL, 10);
+  }
+
+  char path[MAX_PATH_LEN];
+  char message[64];
+  shotFilePath(SHOT_DIR, id, path, sizeof(path));
+  if (id == 0 || !SD.exists(path))
+  {
+    publishCommandResult(shot_result_topic, "error: no such shot");
+    return;
+  }
+  if (pendingRecipeCommand.body[0] == '\0')
+  {
+    publishCommandResult(shot_result_topic, "error: empty rating");
+    return;
+  }
+
+  shotFilePath(RATING_DIR, id, path, sizeof(path));
+  if (!writeSdTextFile(path, pendingRecipeCommand.body))
+  {
+    publishCommandResult(shot_result_topic, "error: could not write to the SD card");
+    return;
+  }
+
+  for (int i = 0; i < publishedShotCount; i++)
+  {
+    if (publishedShots[i].id == id)
+    {
+      publishedShots[i].ratingDue = true;
+    }
+  }
+  snprintf(message, sizeof(message), "ok: rated %06lu", (unsigned long)id);
+  publishCommandResult(shot_result_topic, message);
+}
+
 // Carries out whatever the MQTT callback recorded. Runs from the main loop so
 // the SD card is only touched at a moment of our choosing.
 void processPendingRecipeCommand()
@@ -3009,7 +3650,7 @@ void processPendingRecipeCommand()
 
   if (kind == RECIPE_CMD_TOO_LARGE)
   {
-    publishRecipeResult("error: body too large");
+    publishCommandResult(pendingRecipeCommand.resultTopic, "error: body too large");
     pendingRecipeCommand.kind = RECIPE_CMD_NONE;
     return;
   }
@@ -3019,7 +3660,7 @@ void processPendingRecipeCommand()
   // later.
   if (brewActive)
   {
-    publishRecipeResult("error: brew in progress");
+    publishCommandResult(pendingRecipeCommand.resultTopic, "error: brew in progress");
     pendingRecipeCommand.kind = RECIPE_CMD_NONE;
     return;
   }
@@ -3044,12 +3685,19 @@ void processPendingRecipeCommand()
 
   if (!sdReady)
   {
-    publishRecipeResult("error: no SD card");
+    publishCommandResult(pendingRecipeCommand.resultTopic, "error: no SD card");
     pendingRecipeCommand.kind = RECIPE_CMD_NONE;
     return;
   }
 
-  processRecipeCommand();
+  if (kind == RECIPE_CMD_RATE)
+  {
+    saveShotRating();
+  }
+  else
+  {
+    processRecipeCommand();
+  }
   pendingRecipeCommand.kind = RECIPE_CMD_NONE;
 }
 #endif
@@ -3087,9 +3735,11 @@ void tryReconnectMqtt()
     mqttClient.subscribe(recipe_mode_set_topic);
     mqttClient.subscribe(recipe_save_prefix "+");
     mqttClient.subscribe(recipe_delete_prefix "+");
+    mqttClient.subscribe(shot_rate_prefix "+");
     // The retained topics are refreshed from the main loop.
     recipeStateDirty = true;
     recipeLibraryDirty = true;
+    publishAllShots();
 
 #ifdef ENABLE_HA_DISCOVERY
     publishHaDiscovery();
@@ -3171,7 +3821,7 @@ void checkPendingObservation()
   {
     // Timeout reached with unstable weight: keep the brew record using the
     // current reading as finalWeight.
-    finalizePendingObservation(currentWeight);
+    finalizePendingObservation(currentWeight, false);
     return;
   }
 
@@ -3188,7 +3838,7 @@ void checkPendingObservation()
   }
 
   // Stable within the configured window: accept this as the final weight.
-  finalizePendingObservation(currentWeight);
+  finalizePendingObservation(currentWeight, true);
 }
 
 // Gets "live" Info during brew
@@ -3286,8 +3936,11 @@ float getPressure()
 
   float Pressure = (voltage - sensorMinV) * sensorMaxBar / (sensorMaxV - sensorMinV);
 
-  if (Pressure < 0.0f) return 0.0f;
-  if (Pressure > sensorMaxBar) return sensorMaxBar;
+  if (Pressure < 0.0f) Pressure = 0.0f;
+  if (Pressure > sensorMaxBar) Pressure = sensorMaxBar;
+  // Kept here rather than by the callers, so the shot record sees every
+  // reading there is, including those after the pump was cut.
+  lastPressureBar = Pressure;
   return Pressure;
 }
 
@@ -3793,6 +4446,7 @@ void pressureProfile()
         writeBrewTimerColour(1535);
         writeSetBarValue(0);
         considerShotTime(brewSecs);
+        shotRecordStop("weight");
         return;
       }
     }
@@ -3806,6 +4460,7 @@ void pressureProfile()
       writeSetBarValue(0);
       Serial.print("[SHOT] No scale — stopped at "); Serial.print(activeShotSeconds, 1);
       Serial.println("s, the recipe's remembered time");
+      shotRecordStop("time");
       return;
     }
 
@@ -3918,6 +4573,7 @@ void brewDetect()
       // here on is not its weight.
       pendingObservation = false;
       startShotEvidence();
+      shotRecordStart();
 
       if (recipeInCharge() && activeRecipe.yield > 0.0f && !(scaleConnected && lastWeightTime > 0))
       {
@@ -3954,6 +4610,7 @@ void brewDetect()
     // chatter) and reset boilerFullLatch before it could ever hold.
     if (wasBrewing)
     {
+      shotRecordLeverDown();
       shotCutOff = false;         // Clear cut-off latch for next brew
       resumeIdleBoilerFill();     // Unlock idle control and hand full pump control back to GiCar
       saveRememberedShotTime();   // Out of the shot, so the NVS write cannot hold up pump control

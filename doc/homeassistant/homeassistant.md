@@ -145,6 +145,25 @@ The controller holds **one command at a time** and drops a second that
 arrives before the first is answered. Scripts that send several should wait
 for each answer on `marax/recipe/result`; the card does.
 
+### Shot records
+
+Every shot by recipe is [recorded on the SD card](../recipes/shots.md). The last
+20 are on the broker too:
+
+| Topic | Direction | Payload |
+| --- | --- | --- |
+| `marax/shot/list` | published, retained | Up to 20 shot numbers, comma separated, newest first |
+| `marax/shot/body/<number>` | published, retained | The record, up to about 15 KB |
+| `marax/shot/rating/<number>` | published, retained | The rating, if there is one |
+| `marax/shot/rate/<number>` | subscribed | A rating to store for that shot |
+| `marax/shot/result` | published | `ok: …` or `error: …` for the last rating |
+
+A new shot appears a few seconds after the lever comes down. Shots pulled
+without Wi-Fi follow once it is back. Nothing is sent while the lever is up, and
+a rating sent then is refused, as recipe commands are.
+
+### Tiles from an automation
+
 Putting recipes on the tiles from an automation:
 
 ```yaml
