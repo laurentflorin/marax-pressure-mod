@@ -522,6 +522,13 @@ float pendingWeightAtStop = 0.0f;
 float pendingStabilityCheckWeight = 0.0f;
 unsigned long pendingStabilityCheckTime = 0;
 int pendingBrewTimeS = 0;
+// The weight in the cup after this shot has been taken. When the weight stops a
+// shot that happens while the lever is still up, and lowering the lever must
+// not start a second observation of the same shot.
+bool shotObserved = false;
+
+#define BREW_LOG_PATH "/logs/brews.csv"
+#define BREW_LOG_HEADER "timestamp_ms,recipe,actual_weight,target_weight,brew_time_s,flow_rate_at_stop,pressure_at_stop,extra_weight"
 
 // nunununununununununununununununununununununununununununununun
 // nunununununununununununu Remembered shot times
@@ -1006,15 +1013,7 @@ void setup()
     if (!SD.exists("/logs"))
       SD.mkdir("/logs");
 
-    if (!SD.exists("/logs/brews.csv"))
-    {
-      File f = SD.open("/logs/brews.csv", FILE_WRITE);
-      if (f)
-      {
-        f.println("timestamp_ms,recipe,actual_weight,target_weight,brew_time_s,flow_rate_at_stop,pressure_at_stop,extra_weight");
-        f.close();
-      }
-    }
+    ensureBrewLogHeader();
 
     scanRecipes();
     lastRecipeScanMs = millis();
@@ -2418,12 +2417,48 @@ void startPendingObservation(float flowAtStop, float pressAtStop)
 void finalizePendingObservation(float finalWeight)
 {
   pendingObservation = false;
+  shotObserved = true;
 
   float extraWeight = finalWeight - pendingWeightAtStop;
 
   // Log the shot so the hard-coded pressure/offset table can be checked
   // against what actually landed in the cup.
   saveBrewLog(finalWeight, pendingBrewTimeS, pendingFlowAtStop, pendingPressAtStop, extraWeight);
+}
+
+// Starts the brew log, or puts the header back on one that lost it: earlier
+// firmware replaced the file with every shot, leaving a single bare row.
+void ensureBrewLogHeader()
+{
+  if (!SD.exists(BREW_LOG_PATH))
+  {
+    writeSdTextFile(BREW_LOG_PATH, BREW_LOG_HEADER "\n");
+    return;
+  }
+
+  File f = SD.open(BREW_LOG_PATH);
+  if (!f)
+  {
+    return;
+  }
+  char start[sizeof(BREW_LOG_HEADER)];
+  size_t n = f.read((uint8_t *)start, sizeof(start) - 1);
+  f.close();
+  start[n] = '\0';
+  if (strcmp(start, BREW_LOG_HEADER) == 0)
+  {
+    return;
+  }
+
+  // A log without its header holds one row. Anything too large to be that is
+  // left as it is rather than risked in a rewrite.
+  if (!readSdTextFile(BREW_LOG_PATH, sdTextBuffer, sizeof(sdTextBuffer)))
+  {
+    return;
+  }
+  String text = BREW_LOG_HEADER "\n";
+  text += sdTextBuffer;
+  writeSdTextFile(BREW_LOG_PATH, text.c_str());
 }
 
 void saveBrewLog(float finalWeight, int brewTimeS, float flow, float pres, float extra)
@@ -2433,7 +2468,7 @@ void saveBrewLog(float finalWeight, int brewTimeS, float flow, float pres, float
     return;
   }
 
-  File f = SD.open("/logs/brews.csv", FILE_WRITE);
+  File f = SD.open(BREW_LOG_PATH, FILE_APPEND);
   if (!f)
   {
     return;
@@ -3878,6 +3913,10 @@ void brewDetect()
       writeBrewButtonPicture(25);
       brewActive = true;
       shotCutOff = false;  // Fresh brew — clear the cut-off latch
+      shotObserved = false;
+      // The shot before may still have been settling. What the scale shows from
+      // here on is not its weight.
+      pendingObservation = false;
       startShotEvidence();
 
       if (recipeInCharge() && activeRecipe.yield > 0.0f && !(scaleConnected && lastWeightTime > 0))
@@ -4189,7 +4228,7 @@ void brewTimer(bool start)
       {
         pendingBrewTimeS = brewSecs;
       }
-      else if (scaleConnected && lastWeightTime > 0)
+      else if (scaleConnected && lastWeightTime > 0 && !shotObserved)
       {
         startPendingObservation(flowAtStop, pressAtStop);
         pendingWeightAtStop = weightAtStop;
