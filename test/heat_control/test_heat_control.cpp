@@ -270,7 +270,7 @@ int main()
   size_t logBefore = card[BREW_LOG_PATH].size();
   risingEdges = 0;
   double top = hottest(28 * 60);
-  check(top < 120, "the boiler stays at the cap, give or take a release: " + std::to_string(top) + " C");
+  check(top < 117.5, "the boiler stays at the cap, give or take a release: " + std::to_string(top) + " C");
   check(steam > 111 && hx > 88, "...and does not go cold");
   check(risingEdges >= 8 && risingEdges <= 14, "a relay cycle every two to three minutes, in 28 minutes: " + std::to_string(risingEdges));
   check(timeouts == 0 && longestSignalS <= 121, "the GiCar never reaches its limit, longest signal " + std::to_string(longestSignalS) + " s");

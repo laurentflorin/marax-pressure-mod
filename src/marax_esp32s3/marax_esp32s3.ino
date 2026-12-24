@@ -820,13 +820,15 @@ bool shotCutOff = false;
 // brew mode is switched on by hand.
 #define BREW_MODE_AT_POWER_ON false
 
-const int HOLD_CAP_STEAM_C = 118;       // heat up to here, then hold again
+// Heat up to here, then hold again. The HX settles at 92-93 °C with the steam at
+// 113-116 °C and at 96-97 °C with 120-125 °C (eleven days of history).
+const int HOLD_CAP_STEAM_C = 115;
 const int HOLD_RELEASE_STEAM_C = 112;   // let the GiCar heat from here
 // ...or earlier when a shot has cooled the HX to this, unless the boiler is
 // still hotter than that. Not higher: the HX settles at about 92 °C by itself,
 // and every release costs a relay cycle.
 const int HOLD_RELEASE_HX_C = 90;
-const int HOLD_RELEASE_HX_STEAM_C = 115;
+const int HOLD_RELEASE_HX_STEAM_C = 113;
 const int HOLD_MIN_HX_C = 85;           // colder: still warming up, leave it alone
 // The GiCar's steam targets: 112/118 at rest, 126/128 in a boost, 136/138
 // while it warms up from cold.

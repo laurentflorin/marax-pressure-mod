@@ -69,7 +69,7 @@ decides whether it may:
 | Tile | What happens |
 | --- | --- |
 | **STOCK HEAT** | As after power-on: the GiCar does what it always did |
-| **BREW** | The boost is held back, the steam boiler stays at about 115-119 °C |
+| **BREW** | The boost is held back, the steam boiler stays at about 112-116 °C |
 | **STEAM** | A boost starts and is kept up. Back to BREW by a tap, or by itself after 10 minutes |
 
 The GiCar keeps the heater off while it thinks a shot is running. In brew mode
@@ -83,7 +83,7 @@ dropped its pump request about 150 s into a "shot" and started the boost, with
 the relay still closed. So:
 
 - The relay opens after two minutes at the latest, for 20 s, or 10 s while the
-  boiler is above 118 °C. The GiCar heats a little and can refill the boiler; as
+  boiler is above 115 °C. The GiCar heats a little and can refill the boiler; as
   long as it does (heater off although the steam is below its target), there is
   no new hold. That makes about 12 relay cycles in the
   half hour after a shot.
@@ -123,7 +123,7 @@ The time does the work because the probe is slow: after ten seconds of water it
 still showed the old 106 °C, and then took a minute or two to come down. One
 second per degree comes from only two lever pulls (10 s took about 10 °C off, 4 s
 about 4 °C). *Heat control event* has the numbers to tune it with, e.g. `flush
-result: HX 104 to 94 with 11.0 s of water, steam 118`: if the HX ends up well
+result: HX 104 to 94 with 11.0 s of water, steam 115`: if the HX ends up well
 below 92 °C, lower `FLUSH_MS_PER_C`; if it stays above 96 °C, raise it.
 
 A flush is not a shot: it is not counted or recorded, and is not in the brew log.
@@ -142,7 +142,7 @@ down, tap the tile back to steam, or switch the machine off.**
 | # | Do | Expect |
 | --- | --- | --- |
 | 1 | Tile on STOCK HEAT, pull a normal shot | *Heat control event*: `pump request on throughout`. `never on` means the field is something else |
-| 2 | Tap the tile to BREW, pull a second shot, lower the lever and wait 10 min | *Heat control* alternates between `holding` for up to 2 min and `brew` for 10-20 s. The event says `released: time limit`, never `GiCar let go`. Pump silent, steam settles at 115-119 °C, *Line pressure* does not jump |
+| 2 | Tap the tile to BREW, pull a second shot, lower the lever and wait 10 min | *Heat control* alternates between `holding` for up to 2 min and `brew` for 10-20 s. The event says `released: time limit`, never `GiCar let go`. Pump silent, steam settles at 112-116 °C and the HX at 92-94 °C, from a hot start only after 20 min or more, *Line pressure* does not jump |
 | 3 | Pull a shot when it has said `holding` for at least 90 s | The pump starts about half a second late, the shot runs to its weight and is recorded once. The event says `signal renewed` and `on throughout`. `dropped at … s` means that the break was too short for the GiCar (`SIGNAL_GAP_MS`) |
 | 4 | Take about 200 ml from the hot water tap, tile on BREW | At the next release, within two minutes, the pump refills the boiler |
 | 5 | When the tile says TOO HOT: flush as described above | The pump stops by itself. Two minutes later the event `flush result` shows an HX of about 92-96 °C. Nothing new in the shot card |
