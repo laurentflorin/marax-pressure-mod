@@ -60,6 +60,53 @@ I just put the relay on top of the Gicar unit.
 
 > Note, the MCU of the Marax will switch ground over this switch!
 
+## Heat control
+
+After every lever cycle the GiCar heats the steam boiler to 126-128 °C for four
+minutes, and the heat exchanger (HX) runs hot. The third tile on the home screen
+decides whether it may:
+
+| Tile | What happens |
+| --- | --- |
+| **STOCK HEAT** | As after power-on: the GiCar does what it always did |
+| **BREW** | The boost is held back, the steam boiler stays between about 112 and 118 °C |
+| **STEAM** | A boost starts and is kept up. Back to BREW by a tap, or by itself after 10 minutes |
+
+The GiCar keeps the heater off while it thinks a shot is running. In brew mode
+the brew relay therefore stays closed after the lever has come down (a *hold*),
+and opens only to let the GiCar heat. The pump sits behind the GiCar's relay
+**and** the dimmer, and the dimmer is shut for the whole hold, so the pump gets
+no power. The GiCar can refill the boiler whenever the relay opens, at least
+20 s each time.
+
+A hold ends, which leaves a stock machine, when there was no temperature reading
+for 10 s, after 15 minutes at once, on the cleaning page, and when the pressure
+jumps by more than 3 bar in 2 s. The last one means that the pump runs although
+the dimmer is shut: brew mode then stays off until a restart. It is a rough
+check. Water expanding in the HX raises the pressure too, only more slowly, and
+the limit has not been tried on the machine. 30 minutes after the last lever
+pull the holds stop, the GiCar does one last boost and goes to standby half an
+hour later. A watchdog restarts the ESP32 if it hangs for 30 s.
+
+Shots, their count and their records follow the lever, not the relay.
+
+### Test at the machine
+
+How the GiCar takes to a "shot" of ten minutes is not known yet, so brew mode is
+off at power-on (`BREW_MODE_AT_POWER_ON`). Stay at the machine for this, with
+the Mara X device open in Home Assistant. **If the pump hums while the lever is
+down, tap the tile back to steam, or switch the machine off.**
+
+| # | Do | Expect |
+| --- | --- | --- |
+| 1 | Tile on STOCK HEAT, pull a normal shot | *Heat control event*: `pump request on throughout`. `never on` means the field is something else |
+| 2 | Tap the tile to BREW, pull a second shot, lower the lever and wait 5-10 min | *Heat control* `holding`, *Heating element* off, pump silent, steam falls by about 1 °C a minute, *Line pressure* does not jump |
+| 3 | Pull a shot while it says `holding` | It runs to its weight and is recorded once. The event says `on throughout`. `dropped at … s` means the GiCar has a time limit |
+| 4 | Take about 200 ml from the hot water tap, tile on BREW | Once steam is down to 112 °C the event says `released`, and the pump refills the boiler |
+| 5 | Tap the tile to STEAM | *Heating element* on, about 126 °C within two minutes |
+
+If all five are right, set `BREW_MODE_AT_POWER_ON` to `true`.
+
 ## Power
 
 Using a step down converter, we can use the 12V output of the Gicar to power everything that needs 5V. For me it did not work to power the ESP32 like that via the 5V pin of the ESP32, normally it should work. I tried with a Arduino nano and it worked. The monitor, pressure sensor and SD card reader are all powered via the Gicar 12V output.

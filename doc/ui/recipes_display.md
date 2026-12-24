@@ -40,18 +40,20 @@ page reads it when it opens.
 ## Home page
 
 The home screen becomes the place a guest starts: pick a coffee, and the
-machine is set up for it. The three recipe tiles take the middle of the screen,
-where the logo is now.
+machine is set up for it. Three tiles take the middle of the screen, where the
+logo is now: two recipes, and the switch between brew and steam mode. That
+switch was a third recipe at first. It uses the same component `r3`, and the
+firmware writes its text and colours, so the display file did not change.
 
 ```
 480 × 320
 ┌──────────────────────────────────────────────────────┐
 │  [cup]                 (BT)                [settings] │  y 8–72
 │ ┌──────────────┐  ┌──────────────┐  ┌──────────────┐ │
-│ │Ethiopia Guji │  │House blend   │  │Decaf         │ │
-│ │18g > 40g     │  │18g > 36g     │  │17g > 34g     │ │  y 84–228
-│ │Grind 2.4     │  │Grind 3.0     │  │Grind 2.8     │ │  r1 · r2 · r3
-│ │Temp II       │  │Temp I        │  │Temp 0        │ │
+│ │Ethiopia Guji │  │House blend   │  │BREW          │ │
+│ │18g > 40g     │  │18g > 36g     │  │Steam low     │ │  y 84–228
+│ │Grind 2.4     │  │Grind 3.0     │  │              │ │  r1 · r2 · r3
+│ │Temp II       │  │Temp I        │  │Tap: steam    │ │
 │ └──────────────┘  └──────────────┘  └──────────────┘ │
 │  [boiler] 89                             129 [steam] │  y 240–312
 └──────────────────────────────────────────────────────┘
@@ -257,7 +259,7 @@ pages went (the cleaning page prints `06`). The firmware ignores it.
 
 1. Flash the display and the firmware; set the page indexes first.
 2. In Home Assistant, put two recipes on tiles 1 and 2. They appear on the
-   home screen within a second or two; tile 3 stays hidden.
+   home screen within a second or two; tile 3 shows the heating mode.
 3. Tap one. The brew page opens with the recipe name at the top, its curve in
    the graph and the panel filled in; the serial log shows `[RECIPE] Loaded '…'`.
 4. Back on the home screen, that tile is highlighted.

@@ -41,15 +41,23 @@ static SerialStub Serial;
 // ── Lever, pump and pressure ──────────────────────────────────────────────
 static bool leverUp = false;
 static bool brewActive = false;
+#ifdef REAL_HEAT_CONTROL  // test/heat_control lifts these out of the sketch too
+bool brewState();
+void setPumpBrightness(uint8_t brightness);
+void resumeIdleBoilerFill();
+#else
 static bool brewState() { return leverUp; }
+#endif
 static bool readRawBrewSwitchOn() { return leverUp; }
 
 static int pressureReads = 0;
 static float puckPressure = 0.0f;
 static float getPressure();  // in the test, it sets the sketch's lastPressureBar
 static int pumpBrightness = 255;
+#ifndef REAL_HEAT_CONTROL
 static void setPumpBrightness(int b) { pumpBrightness = b; }
-static void setPressure(float bar) { getPressure(); pumpBrightness = bar > 0 ? 128 : 0; }
+#endif
+static void setPressure(float bar) { getPressure(); setPumpBrightness(bar > 0 ? 128 : 0); }
 
 // ── SD card ───────────────────────────────────────────────────────────────
 static std::map<std::string, std::string> card;
@@ -176,7 +184,9 @@ static bool recipeModeEnabled = true;
 static float activeTargetWeight();
 static bool recipeInCharge() { return recipeModeEnabled; }
 static void saveRememberedShotTime() {}
+#ifndef REAL_HEAT_CONTROL
 static void resumeIdleBoilerFill() { pumpBrightness = 255; }
+#endif
 static void sendNextionCommand(const String &) {}
 static void writeRecipePanel() {}
 static void writeBrewButtonPicture(int) {}

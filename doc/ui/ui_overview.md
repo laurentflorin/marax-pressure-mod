@@ -13,7 +13,7 @@ The home page displays the brew and steam temperature, further the bluetooth sig
 
 By touching the right top icon the settings page can be reached. By touching the coffe cup icon the brew page is opened.
 
-Up to three recipe tiles fill the middle of the home page. Tapping one sets the machine up for that coffee — its pressure curve, and its yield as the target weight — and opens the brew page. The tile of the recipe in use is highlighted. Which recipes appear is chosen in Home Assistant; see [Recipes](../recipes/recipes.md).
+Up to two recipe tiles and the mode tile fill the middle of the home page. The mode tile switches between brew and steam mode, see [Heat control](../build/build.md#heat-control). Tapping one sets the machine up for that coffee — its pressure curve, and its yield as the target weight — and opens the brew page. The tile of the recipe in use is highlighted. Which recipes appear is chosen in Home Assistant; see [Recipes](../recipes/recipes.md).
 
 ## Settings Page
 

@@ -211,11 +211,15 @@ curve, sample for sample.
 ### Home tiles
 
 Which recipe sits on which tile is kept in `/recipes/home_slots.txt`, one line
-with the three tiles left to right and an empty entry for an unused one:
+with the two tiles left to right and an empty entry for an unused one:
 
 ```
-ethiopia_guji,house_blend,
+ethiopia_guji,house_blend
 ```
+
+The third tile switches between brew and steam mode, see
+[Heat control](../build/build.md#heat-control). A file from before that, with
+three names, still loads; the third is ignored.
 
 It lives apart from the recipes so a tile can only ever hold one recipe.
 Deleting a recipe takes it off its tile. A tile naming a recipe that is not on

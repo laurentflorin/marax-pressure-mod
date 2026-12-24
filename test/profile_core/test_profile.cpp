@@ -191,17 +191,22 @@ int main() {
         "labels round-trip");
 
   std::printf("\nhome tiles\n");
-  check(parseHomeSlots("guji,house,decaf\n"), "three tiles");
-  check(std::strcmp(homeSlotScratch[0], "guji") == 0 && std::strcmp(homeSlotScratch[2], "decaf") == 0,
-        "in order");
-  check(parseHomeSlots(",house,"), "unused tiles are empty entries");
-  check(homeSlotScratch[0][0] == '\0' && std::strcmp(homeSlotScratch[1], "house") == 0 &&
-        homeSlotScratch[2][0] == '\0', "...and stay empty");
-  check(parseHomeSlots(""), "no tiles at all");
-  check(parseHomeSlots("guji"), "fewer than three entries");
-  check(!parseHomeSlots("a,b,c,d"), "rejects a fourth tile");
-  check(!parseHomeSlots("../x,,"), "rejects a name that is not a file name");
-  check(!parseHomeSlots("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), "rejects an over-long name");
+  check(parseHomeSlots("guji,house\n", false), "two tiles");
+  check(std::strcmp(homeSlotScratch[0], "guji") == 0 && std::strcmp(homeSlotScratch[1], "house") == 0,
+        "...in order");
+  check(parseHomeSlots(",house", false), "unused tiles are empty entries");
+  check(homeSlotScratch[0][0] == '\0' && std::strcmp(homeSlotScratch[1], "house") == 0,
+        "...and stay empty");
+  check(parseHomeSlots("", false), "no tiles at all");
+  check(parseHomeSlots("guji", false), "fewer than two entries");
+  check(parseHomeSlots("guji,house,", false), "an older card's empty third entry is fine");
+  check(!parseHomeSlots("a,b,c", false), "rejects a third tile");
+  check(parseHomeSlots("guji,house,decaf\n", true), "a file from before the mode tile still loads");
+  check(std::strcmp(homeSlotScratch[0], "guji") == 0 && std::strcmp(homeSlotScratch[1], "house") == 0,
+        "...with its first two tiles");
+  check(!parseHomeSlots("../x,", false), "rejects a name that is not a file name");
+  check(!parseHomeSlots("../x,,", true), "...in a file too");
+  check(!parseHomeSlots("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", false), "rejects an over-long name");
 
   std::printf("\nhome tile text\n");
   char grams[12];

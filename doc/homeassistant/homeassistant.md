@@ -111,14 +111,14 @@ The recipe card below is where recipes are made.
 | --- | --- | --- |
 | `marax/recipe/list` | published, retained | Comma-separated recipe file names |
 | `marax/recipe/active` | published, retained | The selected recipe, or `(none)` |
-| `marax/recipe/home` | published, retained | The three home tiles, e.g. `ethiopia_guji,house_blend,` |
+| `marax/recipe/home` | published, retained | The two recipe tiles, e.g. `ethiopia_guji,house_blend` |
 | `marax/recipe/mode` | published, retained | `ON` or `OFF` |
 | `marax/recipe/body/<name>` | published, retained | Each recipe file as it is on the card |
 | `marax/recipe/result` | published | `ok: …` or `error: …` for the last command |
 | `marax/recipe/select` | subscribed | A recipe file name, or `(none)` |
 | `marax/recipe/save/<name>` | subscribed | A recipe CSV to write to `/recipes/<name>.csv` |
 | `marax/recipe/delete/<name>` | subscribed | Any payload; deletes that recipe |
-| `marax/recipe/home/set` | subscribed | Up to three recipe names, comma separated, one per tile |
+| `marax/recipe/home/set` | subscribed | Up to two recipe names, comma separated, one per tile |
 | `marax/recipe/mode/set` | subscribed | `ON` or `OFF` |
 
 Every recipe is published in full, so the card has the whole library without
@@ -162,6 +162,19 @@ A new shot appears a few seconds after the lever comes down. Shots pulled
 without Wi-Fi follow once it is back. Nothing is sent while the lever is up, and
 a rating sent then is refused, as recipe commands are.
 
+### Brew mode and steam mode
+
+What the two modes do is in [Heat control](../build/build.md#heat-control).
+
+| Topic | Entity | Payload |
+| --- | --- | --- |
+| `marax/heat/brew_mode` | Brew mode (switch) | `ON` or `OFF` |
+| `marax/heat/brew_mode/set` | | `ON`: hold the boost back. `OFF`: steam mode, which asks for a boost |
+| `marax/heat/state` | Heat control | `stock`, `brew`, `holding`, `steam`, `starting boost` or `pump fault` |
+| `marax/heat/event` | Heat control event | What happened last, e.g. `released: boiler cooled down, after 402 s, …` |
+| `marax/sensor/pump_request` | Pump request | `1` while the GiCar's frame says the pump runs. Not confirmed on this machine yet |
+| `marax/sensor/line_pressure` | Line pressure | bar, every 5 s while no shot is running |
+
 ### Tiles from an automation
 
 Putting recipes on the tiles from an automation:
@@ -170,7 +183,7 @@ Putting recipes on the tiles from an automation:
 action: mqtt.publish
 data:
   topic: marax/recipe/home/set
-  payload: ethiopia_guji,house_blend,decaf
+  payload: ethiopia_guji,house_blend
 ```
 
 ### The recipe card
@@ -235,7 +248,7 @@ temperature, and which home tile it is on.
   (classic 9 bar, pre-infusion ramp, blooming, declining, …) or another
   recipe's. The copy is independent: editing it never changes where it came
   from.
-- **Home screen tile** puts the recipe on tile 1, 2 or 3. A tile holds one
+- **Home screen tile** puts the recipe on tile 1 or 2. A tile holds one
   recipe, so the card says which recipe it would replace.
 - **New recipe** starts from a flat 9 bar curve. The file name is made from the
   name when it is first saved, and stays the same if the recipe is renamed

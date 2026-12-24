@@ -25,6 +25,7 @@
 #include <SPI.h>
 #include <Preferences.h>
 #include <driver/uart.h>
+#include <esp_task_wdt.h>
 #include <NimBLEDevice.h>
 #include "FelicitaScale_NimBLE.h"
 
@@ -170,6 +171,13 @@ void updateHomeSlotsUi();
 void writeRecipePanel();
 void handleHomeTileTap();
 void handleRecipeModeTap();
+void handleHeatModeTap();
+void updateHeatTileUi();
+void buildHeatTileText(char *out, size_t outLen);
+const char *heatStateText();
+void setBrewMode(bool on);
+bool heatControl(bool leverUp);
+bool parseMaraxFrame(const char *frame);
 void publishRecipeState();
 
 // nunununununununununununununununununununununununununununununun
@@ -225,6 +233,14 @@ void publishRecipeState();
 #define shot_body_prefix         "marax/shot/body/"
 #define shot_rating_prefix       "marax/shot/rating/"
 #define shot_rate_prefix         "marax/shot/rate/"
+// Brew mode (the boost is held back) or steam mode, see "Heat control". The
+// switch takes ON / OFF; state and event are plain text for the history.
+#define heat_mode_topic          "marax/heat/brew_mode"
+#define heat_mode_set_topic      "marax/heat/brew_mode/set"
+#define heat_state_topic         "marax/heat/state"
+#define heat_event_topic         "marax/heat/event"
+#define pump_request_topic       "marax/sensor/pump_request"
+#define line_pressure_topic      "marax/sensor/line_pressure"
 // Published on the active topic, and offered by the select entity, when no
 // recipe is in charge. The brackets cannot occur in a file name, so it can
 // never collide with a real recipe.
@@ -281,6 +297,12 @@ int steamTargetTemp = 0;
 int maraxMode = 0;
 int fastHeatingCountDown = 0;
 bool heatingElementOn = false;
+// Last field of the frame. Other projects read it as "the GiCar runs the pump";
+// not confirmed on this machine yet.
+bool gicarPumpOn = false;
+// The last whole frame, and when it came. Control decisions need a recent one.
+char lastMaraxFrame[numCharsSerialMarax] = "";
+unsigned long lastValidFrameMs = 0;
 
 // nunununununununununununununununununununununununununununununun
 // nunununununununununununu Pins
@@ -416,7 +438,12 @@ Preferences preferences;
 #define RECIPE_DOSE_MAX_G 40.0f
 #define RECIPE_YIELD_MAX_G 150.0f
 #define RECIPE_TEMP_UNSET -1
-#define RECIPE_HOME_SLOTS 3
+#define RECIPE_HOME_SLOTS 2
+// The third tile (r3 in the display file) switches between brew and steam
+// mode. Its tap arrives as 'R' 3, like the recipe tiles' 'R' 1 and 'R' 2.
+#define HEAT_MODE_TILE 3
+// Up to three names were stored before the third tile became the mode switch.
+#define HOME_SLOTS_FILE_MAX_LEN (3 * RECIPE_NAME_MAX_LEN + 8)
 // Which recipe sits on which home-screen tile. Kept apart from the recipes
 // themselves so a tile can only ever hold one recipe, and moving a recipe onto
 // a tile is a single write rather than a rewrite of whichever file held it
@@ -428,6 +455,8 @@ Preferences preferences;
 #define RECIPE_TILE_BCO           8518
 #define RECIPE_TILE_PCO_ACTIVE    2016
 #define RECIPE_TILE_BCO_ACTIVE   17036
+// The mode tile while the boiler may go up to steam pressure: orange text.
+#define HEAT_TILE_PCO_STEAM      64512
 
 struct RecipeInfo
 {
@@ -459,6 +488,8 @@ bool homeSlotsUiDirty = true;
 // The tile the display reported a tap on (1-based), 0 when there is none.
 // Written by nextionProcessRx(), acted on by handleHomeTileTap().
 int pendingHomeTileTap = 0;
+// The brew/steam tile was tapped. Acted on by handleHeatModeTap().
+bool pendingHeatModeTap = false;
 // The settings switch as the display reported it: 0 off, 1 on, -1 nothing
 // new. Written by nextionProcessRx(), acted on by handleRecipeModeTap().
 int pendingRecipeModeTap = -1;
@@ -483,6 +514,7 @@ enum RecipeCommandKind
   RECIPE_CMD_HOME,
   RECIPE_CMD_MODE,
   RECIPE_CMD_RATE,      // a rating for a recorded shot
+  RECIPE_CMD_HEAT,      // brew mode on or off
   RECIPE_CMD_TOO_LARGE  // recorded so the sender gets an answer either way
 };
 
@@ -757,6 +789,92 @@ unsigned long pressureFilterPrimedAtMs = 0;
 // the pressure-dependent offset, or without the scale the remembered time ran
 // out — keep the pump off until the brew ends (lever released)
 bool shotCutOff = false;
+
+// ─────────────────────────────────────────────────────────────────────────
+// Heat control: brew mode and steam mode
+//
+// After every lever cycle the GiCar heats the steam boiler to 126-128 °C for
+// four minutes, and the heat exchanger follows it up. It keeps the heater off
+// while it thinks a shot is running, though. So in brew mode the brew signal
+// stays on after the lever has come down — a "hold" — and is let go only to
+// heat the boiler back to HOLD_CAP_STEAM_C. In steam mode the GiCar does what
+// it always did.
+//
+// The pump sits behind two switches, the GiCar's relay and the dimmer. A hold
+// closes the first, so the dimmer has to stay at 0 for as long as it lasts:
+// dimmerBlocked makes setPumpBrightness() refuse anything else.
+//
+// Whenever something looks wrong the signal is let go, which leaves a stock
+// Mara X. How to test it at the machine: doc/build/build.md, "Heat control".
+// ─────────────────────────────────────────────────────────────────────────
+
+// Off until the hold has been tested on the machine: it heats as stock until
+// brew mode is switched on by hand.
+#define BREW_MODE_AT_POWER_ON false
+
+const int HOLD_CAP_STEAM_C = 118;       // heat up to here, then hold again
+const int HOLD_RELEASE_STEAM_C = 112;   // let the GiCar heat from here
+// ...or earlier when a shot has cooled the HX to this, unless the boiler is
+// still hotter than that. Not higher: the HX settles at about 92 °C by itself,
+// and every release costs a relay cycle.
+const int HOLD_RELEASE_HX_C = 90;
+const int HOLD_RELEASE_HX_STEAM_C = 115;
+const int HOLD_MIN_HX_C = 85;           // colder: still warming up, leave it alone
+// The GiCar's steam targets: 112/118 at rest, 126/128 in a boost, 136/138
+// while it warms up from cold.
+const int BOOST_TARGET_MIN_C = 120;
+const int WARMUP_TARGET_MIN_C = 132;
+const int STEAM_READY_C = 125;
+
+const unsigned long HOLD_MAX_MS = 15UL * 60UL * 1000UL;
+const unsigned long HOLD_IDLE_LIMIT_MS = 30UL * 60UL * 1000UL;  // no holds this long after the last lever pull
+const unsigned long HOLD_MIN_RELEASE_MS = 20000;  // time for the GiCar to refill the boiler
+const unsigned long HOLD_FRAME_TIMEOUT_MS = 10000;
+const unsigned long HOLD_ARM_MS = 100;      // dimmer off first, then the signal
+const unsigned long HOLD_REOPEN_MS = 300;   // signal off first, then the dimmer
+const unsigned long BOOST_PULSE_MS = 2000;  // a lever cycle the GiCar only imagines
+const unsigned long BOOST_PULSE_GAP_MS = 60000;
+const int BOOST_PULSES_MAX = 3;
+const unsigned long STEAM_MODE_MS = 10UL * 60UL * 1000UL;
+
+// A pump running against the closed group is much faster than water expanding
+// as it heats up: this many bar within HOLD_PRESSURE_SLOTS half seconds.
+const float HOLD_PRESSURE_JUMP_BAR = 3.0f;
+const int HOLD_PRESSURE_SLOTS = 4;
+const unsigned long HOLD_PRESSURE_SLOT_MS = 500;
+const unsigned long HOLD_PRESSURE_SETTLE_MS = 2000;
+
+bool brewModeOn = BREW_MODE_AT_POWER_ON;
+bool holdActive = false;       // the GiCar is told a shot is running, with the lever down
+bool holdIsPulse = false;      // ...only briefly, to set off a boost
+volatile bool dimmerBlocked = false;
+bool brewSignalOn = false;     // what the GiCar is told
+bool pumpFault = false;        // no more holds until the next restart
+bool heatLeverWasUp = false;
+unsigned long holdStartMs = 0;
+unsigned long holdReleasedMs = 0;     // 0 = no hold since the lever was last up
+unsigned long heatActivityMs = 0;     // last lever pull, mode change or warm-up
+unsigned long steamModeSinceMs = 0;   // 0 = steam mode was not asked for
+unsigned long lastBoostPulseMs = 0;
+int boostPulses = 0;
+float holdPressure[HOLD_PRESSURE_SLOTS];
+int holdPressureSlot = 0;
+unsigned long holdPressureSlotMs = 0;
+float holdMaxBar = 0.0f;
+// A shot that starts during a hold shows whether the GiCar limits how long a
+// "shot" may take: it would drop its pump request in the middle.
+unsigned long shotAfterHoldMs = 0;    // how long the hold before this shot was
+unsigned long heatLeverUpMs = 0;
+bool shotPumpRequested = false;
+unsigned long shotPumpDroppedMs = 0;  // into the shot, 0 = it did not
+
+// What happened, for Home Assistant's history. Queued because MQTT is quiet
+// during a shot.
+#define HEAT_EVENT_MAX_LEN 128
+#define HEAT_EVENT_QUEUE 6
+char heatEvents[HEAT_EVENT_QUEUE][HEAT_EVENT_MAX_LEN];
+int heatEventCount = 0;
+bool heatStateDirty = true;
 volatile uint8_t  pumpBrightness = 255;  // 0-255, 255 = full power (no dimming)
 volatile uint32_t zeroCrossCount = 0;    // Incremented in ISR, read in debug
 hw_timer_t *acTimer = NULL;
@@ -795,6 +913,10 @@ void IRAM_ATTR triacTriggerISR() {
 }
 
 void setPumpBrightness(uint8_t brightness) {
+  // During a hold the GiCar's pump relay is closed. Whoever asks, the pump
+  // must not run against the closed group.
+  if (dimmerBlocked) brightness = 0;
+
   portENTER_CRITICAL(&acTimerMux);
   uint8_t prev = pumpBrightness;
   pumpBrightness = brightness;
@@ -865,6 +987,13 @@ void setupOTA()
     .onStart([]() {
       // Safety: kill the pump before the device reboots into new firmware.
       setPumpBrightness(0);
+      // The loop stands still from here on: let go of the brew signal, and do
+      // not let the watchdog restart the board halfway through the upload.
+      dimmerBlocked = true;
+      holdActive = false;
+      brewSignalOn = false;
+      writeBrewRelay(false);
+      disableLoopWDT();
       String type = (ArduinoOTA.getCommand() == U_FLASH) ? "sketch" : "filesystem";
       Serial.println("[OTA] Start updating " + type);
     })
@@ -879,6 +1008,8 @@ void setupOTA()
       }
     })
     .onError([](ota_error_t error) {
+      dimmerBlocked = false;
+      enableLoopWDT();
       Serial.printf("[OTA] Error[%u]: ", error);
       if (error == OTA_AUTH_ERROR)         Serial.println("Auth Failed");
       else if (error == OTA_BEGIN_ERROR)   Serial.println("Begin Failed");
@@ -1145,6 +1276,16 @@ void setup()
   myNex.writeNum("recipeMode", recipeModeEnabled ? 1 : 0);
   updateBrewHeader();
 
+  // Restarts the board when the loop hangs. setup() begins with the brew
+  // signal off, so a restart also ends a hold. Longer than the slowest thing
+  // the loop waits for, a broker that does not answer (about 18 s).
+  esp_task_wdt_config_t watchdog = {};
+  watchdog.timeout_ms = 30000;
+  watchdog.idle_core_mask = 1;  // as the core sets it up: watch core 0's idle task
+  watchdog.trigger_panic = true;
+  esp_task_wdt_reconfigure(&watchdog);
+  enableLoopWDT();
+
   Serial.println("[DEBUG] setup() complete");
 }
 
@@ -1173,6 +1314,7 @@ void loop()
   serviceNextionRx();
   handleHomeTileTap();
   handleRecipeModeTap();
+  handleHeatModeTap();
 
   getMaschineInput();
   updateDisplay();
@@ -1223,6 +1365,10 @@ void callbackfun(char *topic, byte *payload, unsigned int length)
   {
     kind = RECIPE_CMD_MODE;
   }
+  else if (strcmp(topic, heat_mode_set_topic) == 0)
+  {
+    kind = RECIPE_CMD_HEAT;
+  }
   else if (strncmp(topic, recipe_save_prefix, strlen(recipe_save_prefix)) == 0)
   {
     kind = RECIPE_CMD_SAVE;
@@ -1270,6 +1416,24 @@ void callbackfun(char *topic, byte *payload, unsigned int length)
 #endif
 }
 
+#ifndef DISABLE_WIFI_MQTT
+// The mode, what the heat control is doing, and one queued event per call, so
+// each of them reaches Home Assistant's history.
+void publishHeatState()
+{
+  mqttClient.publish(heat_mode_topic, brewModeOn ? "ON" : "OFF", true);
+  mqttClient.publish(heat_state_topic, heatStateText(), true);
+  heatStateDirty = false;
+
+  if (heatEventCount > 0)
+  {
+    mqttClient.publish(heat_event_topic, heatEvents[0], true);
+    heatEventCount--;
+    memmove(heatEvents[0], heatEvents[1], heatEventCount * sizeof(heatEvents[0]));
+  }
+}
+#endif
+
 void updateMqtt()
 {
 #ifndef DISABLE_WIFI_MQTT
@@ -1289,9 +1453,16 @@ void updateMqtt()
     recipeLibraryDirty = false;
   }
 
+  if ((heatStateDirty || heatEventCount > 0) && mqttClient.connected() && !brewActive)
+  {
+    publishHeatState();
+  }
+
   if ((millis() - updateMqttTimer > 5000) && !brewActive && POWER_ON)
   {
-    mqttClient.publish(debug_topic, toCharArray(String(receivedCharsFromMarax)), true);
+    mqttClient.publish(debug_topic, lastMaraxFrame, true);
+    mqttClient.publish(pump_request_topic, gicarPumpOn ? "1" : "0", true);
+    mqttClient.publish(line_pressure_topic, String(lastPressureBar, 1).c_str(), true);
     mqttClient.publish(brewtemp_topic, toCharArray(String(brewTemp)), true);
     mqttClient.publish(steamtemp_topic, toCharArray(String(steamTemp)), true);
     mqttClient.publish(steamtargettemp_topic, toCharArray(String(steamTargetTemp)), true);
@@ -1393,7 +1564,8 @@ bool nextionProcessRx(uint32_t *capture)
     if (head == 0x23)
     {
       // `printh 23 02 <command> <value>` from a touch event in the HMI:
-      //   'R' 1..3 — home tile rN was tapped
+      //   'R' 1..2 — recipe tile rN was tapped
+      //   'R' 3    — the brew/steam tile was tapped
       //   'M' 0/1  — the settings page's "Brew by recipe" switch
       // Custom packets rather than plain touch events, so they do not depend
       // on the component ids the Nextion Editor happens to hand out.
@@ -1408,6 +1580,10 @@ bool nextionProcessRx(uint32_t *capture)
           packet[3] >= 1 && packet[3] <= RECIPE_HOME_SLOTS)
       {
         pendingHomeTileTap = packet[3];
+      }
+      else if (packet[1] == 0x02 && packet[2] == 'R' && packet[3] == HEAT_MODE_TILE)
+      {
+        pendingHeatModeTap = true;
       }
       else if (packet[1] == 0x02 && packet[2] == 'M' && packet[3] <= 1)
       {
@@ -1748,7 +1924,10 @@ static bool validateRecipeBody(const char *body)
 // the recipe need not exist: a tile whose recipe is missing is simply not
 // shown. The result lands in homeSlotScratch so a rejected update changes
 // nothing.
-static bool parseHomeSlots(const char *text)
+//
+// `ignoreExtra` drops names beyond the last tile instead of refusing the lot:
+// a card written before the third tile became the mode switch has three.
+static bool parseHomeSlots(const char *text, bool ignoreExtra)
 {
   memset(homeSlotScratch, 0, sizeof(homeSlotScratch));
 
@@ -1771,7 +1950,7 @@ static bool parseHomeSlots(const char *text)
     memcpy(field, cursor, length);
     field[length] = '\0';
 
-    if (field[0] != '\0')
+    if (field[0] != '\0' && !(ignoreExtra && slot >= RECIPE_HOME_SLOTS))
     {
       if (slot >= RECIPE_HOME_SLOTS ||
           !sanitizeRecipeStem(field, homeSlotScratch[slot], sizeof(homeSlotScratch[slot])))
@@ -2160,12 +2339,12 @@ void loadHomeSlots()
     return;
   }
 
-  char text[RECIPE_HOME_SLOTS * RECIPE_NAME_MAX_LEN + 8];
+  char text[HOME_SLOTS_FILE_MAX_LEN];
   if (!readSdTextFile(RECIPE_HOME_SLOTS_PATH, text, sizeof(text)))
   {
     return;
   }
-  if (!parseHomeSlots(text))
+  if (!parseHomeSlots(text, true))
   {
     Serial.println("[SD] " RECIPE_HOME_SLOTS_PATH " is malformed — no home tiles");
     return;
@@ -2175,9 +2354,8 @@ void loadHomeSlots()
 
 static bool saveHomeSlots()
 {
-  char text[RECIPE_HOME_SLOTS * RECIPE_NAME_MAX_LEN + 8];
-  snprintf(text, sizeof(text), "%s,%s,%s\n",
-           homeSlotStems[0], homeSlotStems[1], homeSlotStems[2]);
+  char text[HOME_SLOTS_FILE_MAX_LEN];
+  snprintf(text, sizeof(text), "%s,%s\n", homeSlotStems[0], homeSlotStems[1]);
   return writeSdTextFile(RECIPE_HOME_SLOTS_PATH, text);
 }
 
@@ -2191,7 +2369,7 @@ static int homeSlotRecipeIndex(int slot)
   return findRecipeIndex(homeSlotStems[slot]);
 }
 
-// Writes the home tiles r1..r3. The text and colours are sent whatever page is
+// Writes the home tiles: the recipes on r1 and r2, the mode on r3. The text and colours are sent whatever page is
 // open — the HMI keeps them if the tiles are vscope global — but `vis` only
 // works on the page that is loaded, so updateDisplay() calls this again each
 // time the home page opens. The home page's own Postinitialize script hides
@@ -2226,6 +2404,8 @@ void updateHomeSlotsUi()
       sendNextionCommand("vis " + tile + "," + String(index >= 0 ? 1 : 0));
     }
   }
+
+  updateHeatTileUi();
 }
 
 // Fills in the recipe panel on the brew page: what to grind, how much to dose,
@@ -3200,6 +3380,27 @@ void publishHaDiscovery()
                   "\"name\":\"Brew by recipe\",\"ic\":\"mdi:notebook-check-outline\","
                   "\"cmd_t\":\"" recipe_mode_set_topic "\"", false);
 
+  // On: the boost after a lever cycle is held back. Off: the GiCar heats as
+  // stock, and switching off asks for a boost.
+  publishHaEntity("switch", "brew_mode", heat_mode_topic,
+                  "\"name\":\"Brew mode\",\"ic\":\"mdi:coffee-maker-outline\","
+                  "\"cmd_t\":\"" heat_mode_set_topic "\"", false);
+
+  publishHaEntity("sensor", "heat_state", heat_state_topic,
+                  "\"name\":\"Heat control\",\"ic\":\"mdi:thermometer-lines\"", true);
+
+  publishHaEntity("sensor", "heat_event", heat_event_topic,
+                  "\"name\":\"Heat control event\",\"ent_cat\":\"diagnostic\","
+                  "\"ic\":\"mdi:text-box-outline\"", false);
+
+  publishHaEntity("binary_sensor", "pump_request", pump_request_topic,
+                  "\"name\":\"Pump request\",\"ent_cat\":\"diagnostic\","
+                  "\"pl_on\":\"1\",\"pl_off\":\"0\"", true);
+
+  publishHaEntity("sensor", "line_pressure", line_pressure_topic,
+                  "\"name\":\"Line pressure\",\"ent_cat\":\"diagnostic\","
+                  "\"dev_cla\":\"pressure\",\"unit_of_meas\":\"bar\",\"stat_cla\":\"measurement\"", true);
+
   publishHaRecipeSelect();
 
   // Profiles are gone. Their retained configs would otherwise keep two dead
@@ -3436,9 +3637,9 @@ static void processRecipeCommand()
   }
   else if (kind == RECIPE_CMD_HOME)
   {
-    if (!parseHomeSlots(pendingRecipeCommand.body))
+    if (!parseHomeSlots(pendingRecipeCommand.body, false))
     {
-      publishRecipeResult("error: home tiles must be up to three recipe names, comma separated");
+      publishRecipeResult("error: home tiles must be up to two recipe names, comma separated");
       return;
     }
 
@@ -3683,6 +3884,23 @@ void processPendingRecipeCommand()
     return;
   }
 
+  if (kind == RECIPE_CMD_HEAT)
+  {
+    const char *payload = pendingRecipeCommand.body;
+    if (strcmp(payload, "ON") == 0 || strcmp(payload, "OFF") == 0)
+    {
+      setBrewMode(strcmp(payload, "ON") == 0);
+      publishRecipeResult(brewModeOn ? "ok: brew mode" : "ok: steam mode");
+    }
+    else
+    {
+      publishRecipeResult("error: brew mode takes ON or OFF");
+    }
+    heatStateDirty = true;
+    pendingRecipeCommand.kind = RECIPE_CMD_NONE;
+    return;
+  }
+
   if (!sdReady)
   {
     publishCommandResult(pendingRecipeCommand.resultTopic, "error: no SD card");
@@ -3733,6 +3951,8 @@ void tryReconnectMqtt()
     mqttClient.subscribe(recipe_select_topic);
     mqttClient.subscribe(recipe_home_set_topic);
     mqttClient.subscribe(recipe_mode_set_topic);
+    mqttClient.subscribe(heat_mode_set_topic);
+    heatStateDirty = true;
     mqttClient.subscribe(recipe_save_prefix "+");
     mqttClient.subscribe(recipe_delete_prefix "+");
     mqttClient.subscribe(shot_rate_prefix "+");
@@ -4080,6 +4300,16 @@ void updateDisplay()
       lastPageId = currentPageId;
     }
 
+    // The mode tile says when there is steam, so it changes by itself.
+    static char lastHeatTile[64] = "";
+    char heatTile[64];
+    buildHeatTileText(heatTile, sizeof(heatTile));
+    if (strcmp(heatTile, lastHeatTile) != 0)
+    {
+      strcpy(lastHeatTile, heatTile);
+      homeSlotsUiDirty = true;
+    }
+
     // Sent on any page, not just the home page: with the tiles vscope global
     // the text lands wherever the display is, so a wrong HOME_PAGE_ID costs
     // only the show/hide, not the tiles' content.
@@ -4150,6 +4380,14 @@ void updateDisplay()
 void updateIdlePumpControl()
 {
   if (brewActive) return;  // During brew, pressureProfile() owns the dimmer
+
+  // heatControl() keeps the pump off, reads the pressure itself, and hands
+  // the pump back once the GiCar's relay is open again.
+  if (dimmerBlocked)
+  {
+    boilerOverPressureSinceMs = 0;
+    return;
+  }
 
   // Do not latch boiler-full before the MaraX reports that it is actually on.
   // During boot, steamTemp is still 0 and the pressure filter may not yet
@@ -4624,10 +4862,319 @@ void brewDetect()
   }
 }
 
+// Queues a line for Home Assistant's history. Drops the oldest when full.
+static void heatEvent(const char *format, ...)
+{
+  if (heatEventCount >= HEAT_EVENT_QUEUE)
+  {
+    memmove(heatEvents[0], heatEvents[1], (HEAT_EVENT_QUEUE - 1) * sizeof(heatEvents[0]));
+    heatEventCount = HEAT_EVENT_QUEUE - 1;
+  }
+
+  va_list args;
+  va_start(args, format);
+  vsnprintf(heatEvents[heatEventCount], HEAT_EVENT_MAX_LEN, format, args);
+  va_end(args);
+  Serial.print("[HEAT] ");
+  Serial.println(heatEvents[heatEventCount]);
+  heatEventCount++;
+  heatStateDirty = true;
+}
+
+// One word for Home Assistant.
+const char *heatStateText()
+{
+  if (pumpFault) return "pump fault";
+  if (holdActive) return holdIsPulse ? "starting boost" : "holding";
+  if (brewModeOn) return "brew";
+  return steamModeSinceMs != 0 ? "steam" : "stock";
+}
+
+// The text of the mode tile: the mode, what it means now, what a tap does.
+void buildHeatTileText(char *out, size_t outLen)
+{
+  if (pumpFault)
+  {
+    snprintf(out, outLen, "STOCK HEAT\\rPump fault\\rRestart");
+  }
+  else if (brewModeOn)
+  {
+    snprintf(out, outLen, "BREW\\rSteam low\\r\\rTap: steam");
+  }
+  else if (steamModeSinceMs != 0)
+  {
+    snprintf(out, outLen, "STEAM\\r%s\\r\\rTap: brew", steamTemp >= STEAM_READY_C ? "Ready" : "Heating");
+  }
+  else
+  {
+    snprintf(out, outLen, "STOCK HEAT\\r\\rTap: brew");
+  }
+}
+
+void updateHeatTileUi()
+{
+  char text[64];
+  buildHeatTileText(text, sizeof(text));
+  bool steam = !brewModeOn && !pumpFault && steamModeSinceMs != 0;
+
+  sendNextionCommand("home.r3.txt=\"" + nextionEscapedText(text) + "\"");
+  sendNextionCommand("home.r3.pco=" + String(steam ? HEAT_TILE_PCO_STEAM : RECIPE_TILE_PCO));
+  sendNextionCommand("home.r3.bco=" + String(RECIPE_TILE_BCO));
+  if (isHomePage(currentPageId))
+  {
+    sendNextionCommand("vis r3,1");
+  }
+}
+
+// Brew mode on, or steam mode. heatControl() does the rest on its next run.
+void setBrewMode(bool on)
+{
+  if (on && pumpFault)
+  {
+    heatEvent("brew mode refused: pump fault, restart the machine");
+    return;
+  }
+
+  brewModeOn = on;
+  steamModeSinceMs = on ? 0 : max(1UL, millis());
+  heatActivityMs = millis();
+  boostPulses = 0;
+  heatStateDirty = true;
+  homeSlotsUiDirty = true;
+  heatEvent(on ? "brew mode" : "steam mode");
+}
+
+void handleHeatModeTap()
+{
+  if (!pendingHeatModeTap)
+  {
+    return;
+  }
+  pendingHeatModeTap = false;
+  if (!brewActive)
+  {
+    setBrewMode(!brewModeOn);
+  }
+}
+
+static void beginHold(bool pulse, const char *why)
+{
+  unsigned long now = millis();
+  dimmerBlocked = true;
+  setPumpBrightness(0);
+  holdActive = true;
+  holdIsPulse = pulse;
+  holdStartMs = now;
+  holdMaxBar = 0.0f;
+  holdPressureSlot = 0;
+  holdPressureSlotMs = now;
+  for (int i = 0; i < HOLD_PRESSURE_SLOTS; i++)
+  {
+    holdPressure[i] = 99.0f;  // nothing measured yet
+  }
+  heatEvent("%s: %s, steam %d HX %d", pulse ? "boost pulse" : "hold", why, steamTemp, brewTemp);
+}
+
+// Lets go of the signal. The dimmer opens HOLD_REOPEN_MS later.
+static void endHold(const char *why)
+{
+  unsigned long now = millis();
+  holdActive = false;
+  holdReleasedMs = max(1UL, now);
+  heatEvent("released: %s, after %lu s, steam %d HX %d, max %.1f bar, pump request %s", why,
+            (now - holdStartMs) / 1000, steamTemp, brewTemp, holdMaxBar, gicarPumpOn ? "on" : "off");
+}
+
+// Whether the line pressure jumped as only a running pump makes it.
+static bool pumpRunsInHold(float bar)
+{
+  unsigned long now = millis();
+  if (bar > holdMaxBar)
+  {
+    holdMaxBar = bar;
+  }
+  // Right after a shot the pressure still settles.
+  if (now - holdStartMs < HOLD_PRESSURE_SETTLE_MS)
+  {
+    return false;
+  }
+
+  float lowest = 99.0f;
+  for (int i = 0; i < HOLD_PRESSURE_SLOTS; i++)
+  {
+    if (holdPressure[i] < lowest) lowest = holdPressure[i];
+  }
+  if (now - holdPressureSlotMs >= HOLD_PRESSURE_SLOT_MS)
+  {
+    holdPressureSlotMs = now;
+    holdPressure[holdPressureSlot] = bar;
+    holdPressureSlot = (holdPressureSlot + 1) % HOLD_PRESSURE_SLOTS;
+  }
+  return bar - lowest > HOLD_PRESSURE_JUMP_BAR;
+}
+
+// What brew mode and steam mode both need before the GiCar may be told
+// anything but the truth.
+static bool holdPossible()
+{
+  unsigned long now = millis();
+  return !pumpFault && POWER_ON && !cleaningModeActive && !cleaningRunActive &&
+         lastValidFrameMs != 0 && now - lastValidFrameMs <= HOLD_FRAME_TIMEOUT_MS;
+}
+
+// Why the GiCar should heat now, or NULL while the boiler is warm enough.
+static const char *boilerNeedsHeat()
+{
+  if (steamTemp <= HOLD_RELEASE_STEAM_C) return "boiler cooled down";
+  if (brewTemp <= HOLD_RELEASE_HX_C && steamTemp <= HOLD_RELEASE_HX_STEAM_C) return "HX cooled down";
+  return NULL;
+}
+
+// Why a running hold has to end, or NULL to go on.
+static const char *holdEndReason()
+{
+  unsigned long now = millis();
+  if (!holdPossible())
+  {
+    return cleaningModeActive || cleaningRunActive ? "cleaning" : "no temperature reading";
+  }
+  if (holdIsPulse)
+  {
+    return now - holdStartMs >= BOOST_PULSE_MS ? "boost" : NULL;
+  }
+  if (!brewModeOn) return "steam mode";
+  if (now - holdStartMs >= HOLD_MAX_MS) return "time limit";
+  if (now - heatActivityMs >= HOLD_IDLE_LIMIT_MS) return "machine not in use";
+  return boilerNeedsHeat();
+}
+
+// Whether there is something to hold back: brew mode, and a machine that is
+// warm and in use.
+static bool holdUseful()
+{
+  return brewModeOn && holdPossible() && brewTemp >= HOLD_MIN_HX_C &&
+         millis() - heatActivityMs < HOLD_IDLE_LIMIT_MS;
+}
+
+// Runs once per loop with the lever's position and returns what the GiCar is
+// to be told. With the lever up that is always the truth.
+bool heatControl(bool leverUp)
+{
+  unsigned long now = millis();
+  bool leverCameDown = heatLeverWasUp && !leverUp;
+  bool leverWentUp = !heatLeverWasUp && leverUp;
+  heatLeverWasUp = leverUp;
+
+  if (leverUp)
+  {
+    heatActivityMs = now;
+    if (leverWentUp)
+    {
+      // The signal is on already, so the GiCar does not notice this shot
+      // beginning.
+      shotAfterHoldMs = holdActive ? now - holdStartMs : 0;
+      heatLeverUpMs = now;
+      shotPumpRequested = false;
+      shotPumpDroppedMs = 0;
+      holdActive = false;
+      holdReleasedMs = 0;
+      dimmerBlocked = false;
+      heatStateDirty = true;
+    }
+    if (gicarPumpOn)
+    {
+      shotPumpRequested = true;
+    }
+    else if (shotPumpRequested && shotPumpDroppedMs == 0)
+    {
+      shotPumpDroppedMs = now - heatLeverUpMs;
+    }
+    return true;
+  }
+
+  if (POWER_ON && steamTargetTemp >= WARMUP_TARGET_MIN_C)
+  {
+    heatActivityMs = now;  // the idle limit counts from the end of the warm-up
+  }
+
+  if (leverCameDown)
+  {
+    char pump[32];
+    if (!shotPumpRequested) snprintf(pump, sizeof(pump), "never on");
+    else if (shotPumpDroppedMs == 0) snprintf(pump, sizeof(pump), "on throughout");
+    else snprintf(pump, sizeof(pump), "dropped at %.1f s", shotPumpDroppedMs / 1000.0f);
+    heatEvent("lever down after %.1f s, hold before %lu s, pump request %s",
+              (now - heatLeverUpMs) / 1000.0f, shotAfterHoldMs / 1000, pump);
+
+    // Straight on, without letting go in between: the GiCar starts its boost
+    // when it sees the lever come down.
+    if (holdUseful() && boilerNeedsHeat() == NULL)
+    {
+      beginHold(false, "lever down");
+    }
+  }
+
+  if (steamModeSinceMs != 0 && !pumpFault && now - steamModeSinceMs >= STEAM_MODE_MS)
+  {
+    setBrewMode(true);
+  }
+
+  if (holdActive)
+  {
+    if (pumpRunsInHold(getPressure()))
+    {
+      // Letting go opens the GiCar's relay, which stops the pump whatever is
+      // wrong with the dimmer.
+      pumpFault = true;
+      brewModeOn = false;
+      steamModeSinceMs = 0;
+      homeSlotsUiDirty = true;
+      endHold("PUMP FAULT, pressure rose during a hold");
+    }
+    else if (const char *reason = holdEndReason())
+    {
+      endHold(reason);
+    }
+  }
+  else if (dimmerBlocked)
+  {
+    if (now - holdReleasedMs >= HOLD_REOPEN_MS)
+    {
+      dimmerBlocked = false;
+      resumeIdleBoilerFill();
+    }
+  }
+  // While the GiCar asks for the pump here it is refilling the boiler, and that
+  // comes first.
+  else if (!gicarPumpOn && (holdReleasedMs == 0 || now - holdReleasedMs >= HOLD_MIN_RELEASE_MS))
+  {
+    if (holdUseful() && steamTemp >= HOLD_CAP_STEAM_C &&
+             steamTargetTemp >= BOOST_TARGET_MIN_C && steamTargetTemp < WARMUP_TARGET_MIN_C)
+    {
+      beginHold(false, "boost");
+    }
+    else if (steamModeSinceMs != 0 && holdPossible() && steamTargetTemp < BOOST_TARGET_MIN_C &&
+             steamTemp < STEAM_READY_C && boostPulses < BOOST_PULSES_MAX &&
+             (boostPulses == 0 || now - lastBoostPulseMs >= BOOST_PULSE_GAP_MS))
+    {
+      boostPulses++;
+      lastBoostPulseMs = now;
+      beginHold(true, "steam mode");
+    }
+  }
+
+  // Coming from rest the signal waits until the dimmer is off for certain.
+  return holdActive && (brewSignalOn || now - holdStartMs >= HOLD_ARM_MS);
+}
+
 bool brewState()
 {
   bool brewOn = readDebouncedBrewSwitchOn();
-  writeBrewRelay(brewOn);  // Signal GiCar: brew switch state
+  // What the GiCar is told may differ from the lever, see "Heat control". The
+  // shot timer, the shot count and the shot records follow the value returned
+  // here, so it has to stay the lever and nothing else.
+  brewSignalOn = heatControl(brewOn);
+  writeBrewRelay(brewSignalOn);
   return brewOn;
 }
 
@@ -4680,17 +5227,99 @@ void writeBrewRelay(bool brewOn)
 #endif
 }
 
+// True for exactly `width` digits, or for nothing at all where that is allowed.
+static bool frameNumber(const char *text, size_t width, bool mayBeEmpty)
+{
+  size_t length = strlen(text);
+  if (length == 0)
+  {
+    return mayBeEmpty;
+  }
+  for (size_t i = 0; i < length; i++)
+  {
+    if (text[i] < '0' || text[i] > '9') return false;
+  }
+  return length == width;
+}
+
+// Reads one frame, e.g. +1.10,103,128,077,0000,1,0
+//   0: version, 1: steam temperature, 2: steam target (may be empty),
+//   3: HX temperature, 4: fast heat countdown, 5: heating element, 6: pump
+//   (older boards leave it out)
+//
+// All or nothing. Every field has a fixed width, so a frame with its start
+// missing cannot pass with its values in the wrong places.
+bool parseMaraxFrame(const char *frame)
+{
+  char buffer[numCharsSerialMarax];
+  if (strlen(frame) >= sizeof(buffer))
+  {
+    return false;
+  }
+  strcpy(buffer, frame);
+
+  // Split by hand: strtok() skips empty fields.
+  char *fields[8];
+  int count = 0;
+  fields[count++] = buffer;
+  for (char *c = buffer; *c != '\0'; c++)
+  {
+    if (*c == ',')
+    {
+      if (count >= 8) return false;
+      *c = '\0';
+      fields[count++] = c + 1;
+    }
+  }
+
+  if (count < 6 || count > 7 ||
+      !frameNumber(fields[1], 3, false) || !frameNumber(fields[2], 3, true) ||
+      !frameNumber(fields[3], 3, false) || !frameNumber(fields[4], 4, true) ||
+      !frameNumber(fields[5], 1, false) || (count == 7 && !frameNumber(fields[6], 1, true)))
+  {
+    return false;
+  }
+
+  int steam = atoi(fields[1]);
+  int hx = atoi(fields[3]);
+  if (steam > 170 || hx > 150)
+  {
+    return false;
+  }
+
+  steamTemp = steam;
+  brewTemp = hx;
+  if (fields[2][0] != '\0') steamTargetTemp = atoi(fields[2]);
+  if (fields[4][0] != '\0') fastHeatingCountDown = atoi(fields[4]);
+  heatingElementOn = fields[5][0] != '0';
+  gicarPumpOn = count == 7 && fields[6][0] != '\0' && fields[6][0] != '0';
+  return true;
+}
+
 // Mara X Machine Input Parser
-// Frame format (CSV): +1.10,023,,0,022,0000,0,0
-// Terminated with CR (\r)
+// Frames end with CR (\r), see parseMaraxFrame()
 void getMaschineInput()
 {
   static unsigned long lastFrameReceivedMs = 0;
+  static unsigned long lastByteReceivedMs = 0;
   bool newFrameThisIteration = false;
+
+  // A frame that stopped halfway is not going to continue. Only a pause says
+  // so: the buffer used to be cleared every five seconds, which cut whatever
+  // frame was arriving in two.
+  if (ndx > 0 && millis() - lastByteReceivedMs > 1000)
+  {
+    ndx = 0;
+  }
   
   while (Serial1.available())
   {
     rc = Serial1.read();
+    lastByteReceivedMs = millis();
+    if (rc == '\n')
+    {
+      continue;
+    }
 
     // Uncomment for raw byte debugging (disabled by default - confirmed working)
     // Serial.print("[RAW] 0x");
@@ -4716,88 +5345,24 @@ void getMaschineInput()
       newFrameThisIteration = true;
       lastFrameReceivedMs = millis();
       
-      // Only log frame if it contains new/changed data (not every poll)
-      static int lastBrewTemp = -1;
-      static int lastSteamTemp = -1;
-      bool tempChanged = false;
+      int brewBefore = brewTemp;
+      int steamBefore = steamTemp;
+      if (parseMaraxFrame(receivedCharsFromMarax))
+      {
+        strcpy(lastMaraxFrame, receivedCharsFromMarax);
+        lastValidFrameMs = lastFrameReceivedMs;
 
-      // Parse CSV format: +1.10,103,128,077,0000,1,0
-      // Manual split to handle empty fields correctly (strtok skips them)
-      // Field 0: Version (+1.10)
-      // Field 1: Steam temp (103 = 103°C)
-      // Field 2: Steam target temp (128°C, or empty)
-      // Field 3: Brew temp (077 = 77°C)
-      // Field 4: Fast heat countdown (0000)
-      // Field 5: Heating element (1 = on)
-      // Field 6: Unknown
-      
-      char parseBuffer[numCharsSerialMarax];
-      strncpy(parseBuffer, receivedCharsFromMarax, sizeof(parseBuffer));
-      
-      char* fields[8];
-      int fieldCount = 0;
-      char* start = parseBuffer;
-      
-      // Split by commas, preserving empty fields
-      for (int i = 0; parseBuffer[i] != '\0' && fieldCount < 8; i++)
-      {
-        if (parseBuffer[i] == ',')
+        // Only log when temps actually change
+        if (brewTemp != brewBefore || steamTemp != steamBefore)
         {
-          parseBuffer[i] = '\0';
-          fields[fieldCount++] = start;
-          start = &parseBuffer[i + 1];
+          Serial.print("[DEBUG] Machine frame: ");
+          Serial.println(lastMaraxFrame);
         }
       }
-      if (fieldCount < 8)
+      else
       {
-        fields[fieldCount++] = start;  // Last field
-      }
-      
-      // Parse fields
-      // field[1]=steam temp  field[2]=steam target  field[3]=brew temp
-      // field[4]=countdown   field[5]=heating
-      if (fieldCount > 3 && fields[3][0] != '\0')
-      {
-        int newBrewTemp = atoi(fields[3]);
-        if (newBrewTemp != lastBrewTemp)
-        {
-          tempChanged = true;
-          lastBrewTemp = newBrewTemp;
-        }
-        brewTemp = newBrewTemp;
-      }
-      if (fieldCount > 2 && fields[2][0] != '\0')
-      {
-        steamTargetTemp = atoi(fields[2]);
-      }
-      if (fieldCount > 1 && fields[1][0] != '\0')
-      {
-        int newSteamTemp = atoi(fields[1]);
-        if (newSteamTemp != lastSteamTemp)
-        {
-          tempChanged = true;
-          lastSteamTemp = newSteamTemp;
-        }
-        steamTemp = newSteamTemp;
-      }
-      if (fieldCount > 4 && fields[4][0] != '\0')
-      {
-        fastHeatingCountDown = atoi(fields[4]);
-      }
-      if (fieldCount > 5 && fields[5][0] != '\0')
-      {
-        heatingElementOn = atoi(fields[5]);
-      }
-      
-      // Only log when temps actually change
-      if (tempChanged)
-      {
-        Serial.print("[DEBUG] Machine frame: ");
+        Serial.print("[DEBUG] Machine frame ignored: ");
         Serial.println(receivedCharsFromMarax);
-        Serial.print("[DEBUG] Temps - brew:"); Serial.print(brewTemp);
-        Serial.print("°C steam:"); Serial.print(steamTemp);
-        Serial.print("°C target:"); Serial.print(steamTargetTemp);
-        Serial.print("°C heating:"); Serial.println(heatingElementOn ? "ON" : "OFF");
       }
     }
   }
@@ -4822,6 +5387,7 @@ void getMaschineInput()
     steamTargetTemp = 0;
     fastHeatingCountDown = 0;
     heatingElementOn = 0;
+    gicarPumpOn = false;
 
 #ifndef DISABLE_WIFI_MQTT
     if (mqttClient.connected())
@@ -4840,9 +5406,7 @@ void getMaschineInput()
   if (millis() - serialMaraxUpdateMillis > 5000)
   {
     serialMaraxUpdateMillis = millis();
-    memset(receivedCharsFromMarax, 0, numCharsSerialMarax);
-    ndx = 0;
-    
+
     // Reduced logging - only every 30 seconds (machine communication confirmed working)
     static unsigned long lastPollDebugMs = 0;
     if (millis() - lastPollDebugMs > 30000)
