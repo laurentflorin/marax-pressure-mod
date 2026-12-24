@@ -800,6 +800,11 @@ bool shotCutOff = false;
 // heat the boiler back to HOLD_CAP_STEAM_C. In steam mode the GiCar does what
 // it always did.
 //
+// The GiCar lets go by itself when a "shot" takes about 150 s, and starts the
+// boost. Measured once, on 2026-12-24. The signal is therefore never on for
+// longer than SIGNAL_MAX_MS without a break, and when the GiCar drops its pump
+// request during a hold, the hold is over.
+//
 // The pump sits behind two switches, the GiCar's relay and the dimmer. A hold
 // closes the first, so the dimmer has to stay at 0 for as long as it lasts:
 // dimmerBlocked makes setPumpBrightness() refuse anything else.
@@ -826,9 +831,18 @@ const int BOOST_TARGET_MIN_C = 120;
 const int WARMUP_TARGET_MIN_C = 132;
 const int STEAM_READY_C = 125;
 
-const unsigned long HOLD_MAX_MS = 15UL * 60UL * 1000UL;
+// The GiCar's limit runs from the moment the signal goes on, and a shot between
+// two holds does not interrupt it. So these count the signal, not the hold.
+const unsigned long SIGNAL_MAX_MS = 120000;
+const unsigned long SHOT_RENEW_MS = 60000;  // on for longer than this: a shot gets a fresh signal,
+const unsigned long SIGNAL_GAP_MS = 500;    // after a break this long, so it cannot run into the limit
+const unsigned long PUMP_REQUEST_LAG_MS = 1000;  // until the frames show what the signal did
 const unsigned long HOLD_IDLE_LIMIT_MS = 30UL * 60UL * 1000UL;  // no holds this long after the last lever pull
-const unsigned long HOLD_MIN_RELEASE_MS = 20000;  // time for the GiCar to refill the boiler
+// Time for the GiCar to refill the boiler. It heats meanwhile, about 8 °C a
+// minute, and a two-minute hold only loses about 2 °C. So above the cap the
+// release is shorter, or the boiler would get a little hotter every time.
+const unsigned long HOLD_MIN_RELEASE_MS = 20000;
+const unsigned long HOLD_HOT_RELEASE_MS = 10000;
 const unsigned long HOLD_FRAME_TIMEOUT_MS = 10000;
 const unsigned long HOLD_ARM_MS = 100;      // dimmer off first, then the signal
 const unsigned long HOLD_REOPEN_MS = 300;   // signal off first, then the dimmer
@@ -849,6 +863,10 @@ bool holdActive = false;       // the GiCar is told a shot is running, with the 
 bool holdIsPulse = false;      // ...only briefly, to set off a boost
 volatile bool dimmerBlocked = false;
 bool brewSignalOn = false;     // what the GiCar is told
+unsigned long signalChangedMs = 0;  // when that last changed,
+unsigned long signalLastedMs = 0;   // and how long the signal had been on when it went off
+bool signalPumpSeen = false;        // the GiCar has asked for the pump since the signal went on
+bool shotRenewing = false;          // a shot has begun and waits for its fresh signal
 bool pumpFault = false;        // no more holds until the next restart
 bool heatLeverWasUp = false;
 unsigned long holdStartMs = 0;
@@ -864,6 +882,7 @@ float holdMaxBar = 0.0f;
 // A shot that starts during a hold shows whether the GiCar limits how long a
 // "shot" may take: it would drop its pump request in the middle.
 unsigned long shotAfterHoldMs = 0;    // how long the hold before this shot was
+bool shotRenewed = false;             // the shot got a fresh signal
 unsigned long heatLeverUpMs = 0;
 bool shotPumpRequested = false;
 unsigned long shotPumpDroppedMs = 0;  // into the shot, 0 = it did not
@@ -5013,6 +5032,40 @@ static bool pumpRunsInHold(float bar)
   return bar - lowest > HOLD_PRESSURE_JUMP_BAR;
 }
 
+// Every change of the brew signal goes through here, except for an OTA update.
+static void setBrewSignal(bool on)
+{
+  if (on != brewSignalOn)
+  {
+    unsigned long now = millis();
+    if (on)
+    {
+      signalPumpSeen = false;
+    }
+    else
+    {
+      signalLastedMs = now - signalChangedMs;
+    }
+    signalChangedMs = now;
+    brewSignalOn = on;
+  }
+  writeBrewRelay(on);
+}
+
+// Whether the pump request in the last frame belongs to the signal that is on
+// now, and not to what was before it.
+static bool pumpRequestCurrent()
+{
+  return brewSignalOn && (long)(lastValidFrameMs - signalChangedMs) >= (long)PUMP_REQUEST_LAG_MS;
+}
+
+// The GiCar took the signal for a shot at first and does not any more: it has
+// opened its pump relay and heats again, whatever it is told.
+static bool gicarLetGo()
+{
+  return signalPumpSeen && pumpRequestCurrent() && !gicarPumpOn;
+}
+
 // What brew mode and steam mode both need before the GiCar may be told
 // anything but the truth.
 static bool holdPossible()
@@ -5043,7 +5096,8 @@ static const char *holdEndReason()
     return now - holdStartMs >= BOOST_PULSE_MS ? "boost" : NULL;
   }
   if (!brewModeOn) return "steam mode";
-  if (now - holdStartMs >= HOLD_MAX_MS) return "time limit";
+  if (gicarLetGo()) return "GiCar let go";
+  if (brewSignalOn && now - signalChangedMs >= SIGNAL_MAX_MS) return "time limit";
   if (now - heatActivityMs >= HOLD_IDLE_LIMIT_MS) return "machine not in use";
   return boilerNeedsHeat();
 }
@@ -5057,21 +5111,30 @@ static bool holdUseful()
 }
 
 // Runs once per loop with the lever's position and returns what the GiCar is
-// to be told. With the lever up that is always the truth.
+// to be told. With the lever up that is the truth, except for the short break
+// that gives a shot late in a hold a fresh signal.
 bool heatControl(bool leverUp)
 {
   unsigned long now = millis();
   bool leverCameDown = heatLeverWasUp && !leverUp;
   bool leverWentUp = !heatLeverWasUp && leverUp;
   heatLeverWasUp = leverUp;
+  if (gicarPumpOn && pumpRequestCurrent())
+  {
+    signalPumpSeen = true;
+  }
 
   if (leverUp)
   {
     heatActivityMs = now;
     if (leverWentUp)
     {
-      // The signal is on already, so the GiCar does not notice this shot
-      // beginning.
+      // During a hold the signal is on already, so the GiCar does not notice
+      // this shot beginning and its time limit runs on. A break starts both
+      // afresh. The same goes for a hold that ended only just now.
+      unsigned long onMs = brewSignalOn ? now - signalChangedMs : signalLastedMs;
+      shotRenewing = onMs > SHOT_RENEW_MS && (brewSignalOn || now - signalChangedMs < SIGNAL_GAP_MS);
+      shotRenewed = shotRenewing;
       shotAfterHoldMs = holdActive ? now - holdStartMs : 0;
       heatLeverUpMs = now;
       shotPumpRequested = false;
@@ -5081,16 +5144,35 @@ bool heatControl(bool leverUp)
       dimmerBlocked = false;
       heatStateDirty = true;
     }
-    if (gicarPumpOn)
+    if (shotRenewing)
     {
-      shotPumpRequested = true;
+      if (brewSignalOn || now - signalChangedMs < SIGNAL_GAP_MS)
+      {
+        // The relays switch without the pump behind them.
+        dimmerBlocked = true;
+        setPumpBrightness(0);
+        return false;
+      }
+      // Full power, as brewDetect() gives every shot. It did so already, but
+      // the dimmer was blocked. A recipe's curve takes over in this same pass.
+      shotRenewing = false;
+      dimmerBlocked = false;
+      setPumpBrightness(255);
     }
-    else if (shotPumpRequested && shotPumpDroppedMs == 0)
+    if (pumpRequestCurrent())
     {
-      shotPumpDroppedMs = now - heatLeverUpMs;
+      if (gicarPumpOn)
+      {
+        shotPumpRequested = true;
+      }
+      else if (shotPumpRequested && shotPumpDroppedMs == 0)
+      {
+        shotPumpDroppedMs = now - heatLeverUpMs;
+      }
     }
     return true;
   }
+  shotRenewing = false;
 
   if (POWER_ON && steamTargetTemp >= WARMUP_TARGET_MIN_C)
   {
@@ -5103,14 +5185,21 @@ bool heatControl(bool leverUp)
     if (!shotPumpRequested) snprintf(pump, sizeof(pump), "never on");
     else if (shotPumpDroppedMs == 0) snprintf(pump, sizeof(pump), "on throughout");
     else snprintf(pump, sizeof(pump), "dropped at %.1f s", shotPumpDroppedMs / 1000.0f);
-    heatEvent("lever down after %.1f s, hold before %lu s, pump request %s",
-              (now - heatLeverUpMs) / 1000.0f, shotAfterHoldMs / 1000, pump);
+    heatEvent("lever down after %.1f s, hold before %lu s%s, pump request %s",
+              (now - heatLeverUpMs) / 1000.0f, shotAfterHoldMs / 1000,
+              shotRenewed ? ", signal renewed" : "", pump);
 
     // Straight on, without letting go in between: the GiCar starts its boost
-    // when it sees the lever come down.
-    if (holdUseful() && boilerNeedsHeat() == NULL)
+    // when it sees the lever come down. Not when the signal has used up its
+    // time: then the GiCar gets its break now, as after any other hold.
+    bool signalGood = brewSignalOn && now - signalChangedMs < SIGNAL_MAX_MS && !gicarLetGo();
+    if (signalGood && holdUseful() && boilerNeedsHeat() == NULL)
     {
       beginHold(false, "lever down");
+    }
+    else if (!signalGood)
+    {
+      holdReleasedMs = max(1UL, now);
     }
   }
 
@@ -5146,7 +5235,8 @@ bool heatControl(bool leverUp)
   }
   // While the GiCar asks for the pump here it is refilling the boiler, and that
   // comes first.
-  else if (!gicarPumpOn && (holdReleasedMs == 0 || now - holdReleasedMs >= HOLD_MIN_RELEASE_MS))
+  else if (!gicarPumpOn && (holdReleasedMs == 0 || now - holdReleasedMs >=
+                            (steamTemp > HOLD_CAP_STEAM_C ? HOLD_HOT_RELEASE_MS : HOLD_MIN_RELEASE_MS)))
   {
     if (holdUseful() && steamTemp >= HOLD_CAP_STEAM_C &&
              steamTargetTemp >= BOOST_TARGET_MIN_C && steamTargetTemp < WARMUP_TARGET_MIN_C)
@@ -5173,8 +5263,7 @@ bool brewState()
   // What the GiCar is told may differ from the lever, see "Heat control". The
   // shot timer, the shot count and the shot records follow the value returned
   // here, so it has to stay the lever and nothing else.
-  brewSignalOn = heatControl(brewOn);
-  writeBrewRelay(brewSignalOn);
+  setBrewSignal(heatControl(brewOn));
   return brewOn;
 }
 

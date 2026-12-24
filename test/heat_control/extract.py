@@ -32,7 +32,7 @@ out += span("bool boilerFullLatch", "pressureFilterPrimedAtMs")
 out += span("#define BREW_MODE_AT_POWER_ON", "bool heatStateDirty")
 
 functions = """setPumpBrightness resumeIdleBoilerFill updateIdlePumpControl heatEvent heatStateText
-    buildHeatTileText setBrewMode beginHold endHold pumpRunsInHold holdPossible boilerNeedsHeat
+    buildHeatTileText setBrewMode beginHold endHold pumpRunsInHold setBrewSignal pumpRequestCurrent gicarLetGo holdPossible boilerNeedsHeat
     holdEndReason holdUseful heatControl brewState readDebouncedBrewSwitchOn frameNumber
     parseMaraxFrame""".split()
 bodies = [grab(n) for n in functions]

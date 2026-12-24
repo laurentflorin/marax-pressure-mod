@@ -69,18 +69,32 @@ decides whether it may:
 | Tile | What happens |
 | --- | --- |
 | **STOCK HEAT** | As after power-on: the GiCar does what it always did |
-| **BREW** | The boost is held back, the steam boiler stays between about 112 and 118 °C |
+| **BREW** | The boost is held back, the steam boiler stays at about 115-119 °C |
 | **STEAM** | A boost starts and is kept up. Back to BREW by a tap, or by itself after 10 minutes |
 
 The GiCar keeps the heater off while it thinks a shot is running. In brew mode
 the brew relay therefore stays closed after the lever has come down (a *hold*),
 and opens only to let the GiCar heat. The pump sits behind the GiCar's relay
 **and** the dimmer, and the dimmer is shut for the whole hold, so the pump gets
-no power. The GiCar can refill the boiler whenever the relay opens, at least
-20 s each time.
+no power.
+
+The GiCar has a time limit of its own. In the first test, on 2026-12-24, it
+dropped its pump request about 150 s into a "shot" and started the boost, with
+the relay still closed. So:
+
+- The relay opens after two minutes at the latest, for 20 s, or 10 s while the
+  boiler is above 118 °C. The GiCar heats a little and can refill the boiler; as
+  long as it does, there is no new hold. That makes about 12 relay cycles in the
+  half hour after a shot.
+- The two minutes include the shot before the hold.
+- A shot that starts when the relay has been closed for more than a minute gets
+  half a second with the relay open first, so the limit starts afresh. The pump
+  starts that much later. The shot is timed and recorded from the lever as
+  always.
+- When the GiCar drops its pump request during a hold, the hold ends at once.
 
 A hold ends, which leaves a stock machine, when there was no temperature reading
-for 10 s, after 15 minutes at once, on the cleaning page, and when the pressure
+for 10 s, on the cleaning page, and when the pressure
 jumps by more than 3 bar in 2 s. The last one means that the pump runs although
 the dimmer is shut: brew mode then stays off until a restart. It is a rough
 check. Water expanding in the HX raises the pressure too, only more slowly, and
@@ -92,17 +106,17 @@ Shots, their count and their records follow the lever, not the relay.
 
 ### Test at the machine
 
-How the GiCar takes to a "shot" of ten minutes is not known yet, so brew mode is
-off at power-on (`BREW_MODE_AT_POWER_ON`). Stay at the machine for this, with
+Holds of two minutes have only run in a simulation so far, so brew mode is off
+at power-on (`BREW_MODE_AT_POWER_ON`). Stay at the machine for this, with
 the Mara X device open in Home Assistant. **If the pump hums while the lever is
 down, tap the tile back to steam, or switch the machine off.**
 
 | # | Do | Expect |
 | --- | --- | --- |
 | 1 | Tile on STOCK HEAT, pull a normal shot | *Heat control event*: `pump request on throughout`. `never on` means the field is something else |
-| 2 | Tap the tile to BREW, pull a second shot, lower the lever and wait 5-10 min | *Heat control* `holding`, *Heating element* off, pump silent, steam falls by about 1 °C a minute, *Line pressure* does not jump |
-| 3 | Pull a shot while it says `holding` | It runs to its weight and is recorded once. The event says `on throughout`. `dropped at … s` means the GiCar has a time limit |
-| 4 | Take about 200 ml from the hot water tap, tile on BREW | Once steam is down to 112 °C the event says `released`, and the pump refills the boiler |
+| 2 | Tap the tile to BREW, pull a second shot, lower the lever and wait 10 min | *Heat control* alternates between `holding` for up to 2 min and `brew` for 10-20 s. The event says `released: time limit`, never `GiCar let go`. Pump silent, steam settles at 115-119 °C, *Line pressure* does not jump |
+| 3 | Pull a shot when it has said `holding` for at least 90 s | The pump starts about half a second late, the shot runs to its weight and is recorded once. The event says `signal renewed` and `on throughout`. `dropped at … s` means that the break was too short for the GiCar (`SIGNAL_GAP_MS`) |
+| 4 | Take about 200 ml from the hot water tap, tile on BREW | At the next release, within two minutes, the pump refills the boiler |
 | 5 | Tap the tile to STEAM | *Heating element* on, about 126 °C within two minutes |
 
 If all five are right, set `BREW_MODE_AT_POWER_ON` to `true`.

@@ -171,7 +171,7 @@ What the two modes do is in [Heat control](../build/build.md#heat-control).
 | `marax/heat/brew_mode` | Brew mode (switch) | `ON` or `OFF` |
 | `marax/heat/brew_mode/set` | | `ON`: hold the boost back. `OFF`: steam mode, which asks for a boost |
 | `marax/heat/state` | Heat control | `stock`, `brew`, `holding`, `steam`, `starting boost` or `pump fault` |
-| `marax/heat/event` | Heat control event | What happened last, e.g. `released: boiler cooled down, after 402 s, …` |
+| `marax/heat/event` | Heat control event | What happened last, e.g. `released: time limit, after 120 s, …` |
 | `marax/sensor/pump_request` | Pump request | `1` while the GiCar's frame says the pump runs. Not confirmed on this machine yet |
 | `marax/sensor/line_pressure` | Line pressure | bar, every 5 s while no shot is running |
 

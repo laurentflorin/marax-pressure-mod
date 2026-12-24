@@ -39,15 +39,33 @@ static bool warmingUp = false, framesArrive = true, gicarSawSignal = false, dimm
 static bool drainBoiler = false;     // the hot water tap took water: refill at the next chance
 static float flow = 0;
 static int lastTarget = 118;
+// What the real one did on 2026-12-24: 150 s into a "shot" it dropped the pump
+// request and began a boost, with the signal still on.
+static unsigned long gicarLimitMs = 150000, signalSince = 0, signalGoneSince = 0;
+static bool timedOut = false;
+static const unsigned long GICAR_DEBOUNCE_MS = 200;  // a guess, on the slow side
 
 // Counted on every pass, for the whole run.
 static long pumpAgainstClosedGroup = 0, leverLied = 0, leverUpWithoutSignal = 0;
+static int timeouts = 0, longestSignalS = 0;
+static long pumplessShot = 0;        // passes of a shot without the GiCar's relay
 static int boosts = 0, fallingEdges = 0, risingEdges = 0, refills = 0;
 static std::vector<std::string> events;
 
 static void gicar()
 {
-  if (signalToGicar && !gicarSawSignal) risingEdges++;
+  if (signalToGicar) signalGoneSince = 0;
+  else if (signalGoneSince == 0) signalGoneSince = testNowMs;
+  // A break shorter than its debounce time goes unnoticed.
+  bool signalToGicar = ::signalToGicar || (gicarSawSignal && testNowMs - signalGoneSince < GICAR_DEBOUNCE_MS);
+
+  if (signalToGicar && !gicarSawSignal) { risingEdges++; signalSince = testNowMs; timedOut = false; }
+  if (signalToGicar && !timedOut && testNowMs - signalSince >= gicarLimitMs)
+  {
+    timedOut = true; timeouts++; boosts++;
+    boostUntil = testNowMs + 240000;
+  }
+  if (signalToGicar) longestSignalS = std::max<int>(longestSignalS, (testNowMs - signalSince) / 1000);
   if (!signalToGicar && gicarSawSignal)
   {
     fallingEdges++;
@@ -55,6 +73,7 @@ static void gicar()
     relayClosedUntil = testNowMs + 60;  // relays take a moment to open
   }
   gicarSawSignal = signalToGicar;
+  signalToGicar = signalToGicar && !timedOut;  // from here on: what it acts on
 
   if (warmingUp && hx >= 90) { warmingUp = false; boostUntil = testNowMs + 240000; }
   if (drainBoiler && !signalToGicar) { drainBoiler = false; refills++; refillUntil = testNowMs + 30000; }
@@ -70,13 +89,15 @@ static void gicar()
 
   bool refilling = testNowMs < refillUntil;
   bool relay = signalToGicar || refilling || testNowMs < relayClosedUntil;
+  if (brewSwitchStableOn && !relay) pumplessShot++;
   bool pumpHasPower = relay && (pumpBrightness > 0 || dimmerShorted);
   // Without a hold the pump runs on for as long as the relay takes to open
   // after the lever came down. It does that in a stock machine too.
-  bool held = signalToGicar || holdReleasedMs != 0;
+  bool held = ::signalToGicar || holdReleasedMs != 0;
   if (pumpHasPower && held && !brewSwitchStableOn && !refilling) pumpAgainstClosedGroup++;
 
-  if (brewActive) puckPressure = shotCutOff ? puckPressure * 0.98f : 8.4f;
+  // The puck: up to 8.4 bar within a second of pumping, and down again without.
+  if (brewActive) puckPressure = pumpHasPower ? std::min(8.4f, puckPressure + 0.2f) : puckPressure * 0.98f;
   else if (pumpHasPower && !refilling) puckPressure = std::min(12.0f, puckPressure + 0.15f);
   else puckPressure = std::max(0.0f, puckPressure - 0.1f);
 
@@ -109,7 +130,7 @@ static void pass()
   serviceShotRecords();
 
   if (brewActive != brewSwitchStableOn && !cleaningModeActive) leverLied++;
-  if (brewSwitchStableOn && !signalToGicar) leverUpWithoutSignal++;
+  if (brewSwitchStableOn && !signalToGicar && !shotRenewing) leverUpWithoutSignal++;
   while (heatEventCount > 0)
   {
     events.push_back(heatEvents[0]);
@@ -194,7 +215,7 @@ int main()
   check(holdActive && signalToGicar && pumpBrightness == 0, "after the shot the signal stays on with the dimmer shut");
   check(fallingEdges == 0 && boosts == 0, "the GiCar never sees the lever come down");
   int firstShot = lastShotId;
-  run(60);
+  run(10);
   while (testNowMs % 200) pass();
   int rows = lastShotId, counted = shotCount;
   check(holdActive, "the next shot starts in the middle of a hold");
@@ -203,7 +224,7 @@ int main()
   int heldShot = lastShotId;
   check(heldShot == rows + 1 && shotCount == counted + 1, "one shot, one record, counted once");
   check(risingEdges == 1 && fallingEdges == 0, "the signal did not flicker as the lever went up");
-  check(said("hold before 6") && said("pump request on throughout"), "the history says how the GiCar took it");
+  check(said("hold before 1") && !said("signal renewed") && said("pump request on throughout"), "the history says how the GiCar took it");
 
   machine();
   while (testNowMs % 200) pass();
@@ -212,18 +233,21 @@ int main()
   check(recordOf(lastShotId).size() > 2000 && recordOf(lastShotId) == recordOf(heldShot),
         "the record is the same, sample for sample, as the same shot without a hold");
   check(recordOf(heldShot).find("stop,weight\n") != std::string::npos, "...and the weight ended it");
+  int plainShot = lastShotId;
 
   printf("\na day in brew mode\n");
   machine();
   setBrewMode(true);
   shot(30); run(8);
+  timeouts = longestSignalS = 0;
   uint32_t recordsBefore = lastShotId; int countBefore = shotCount;
   size_t logBefore = card[BREW_LOG_PATH].size();
   risingEdges = 0;
   double top = hottest(28 * 60);
-  check(top < 119, "the boiler stays under the cap");
+  check(top < 120, "the boiler stays at the cap, give or take a release: " + std::to_string(top) + " C");
   check(steam > 111 && hx > 88, "...and does not go cold");
-  check(risingEdges >= 2 && risingEdges <= 6, "a handful of relay cycles in 28 minutes: " + std::to_string(risingEdges));
+  check(risingEdges >= 8 && risingEdges <= 14, "a relay cycle every two to three minutes, in 28 minutes: " + std::to_string(risingEdges));
+  check(timeouts == 0 && longestSignalS <= 121, "the GiCar never reaches its limit, longest signal " + std::to_string(longestSignalS) + " s");
   check(lastShotId == recordsBefore && shotCount == countBefore && card[BREW_LOG_PATH].size() == logBefore,
         "none of it looks like a shot");
   run(10 * 60);
@@ -266,10 +290,65 @@ int main()
   check(!holdActive, "...after a backflush as well");
 
   machine(150); setBrewMode(true); shot(30);
-  run(14 * 60);
-  check(holdActive, "a very hot boiler is held for a long time");
-  run(2 * 60);
-  check(said("time limit"), "...but not beyond a quarter of an hour at once");
+  run(85);
+  check(holdActive && !said("time limit"), "a very hot boiler is held for a while");
+  run(10);
+  check(!holdActive && said("time limit"), "...two minutes at most, and the shot before it counts");
+  run(8);
+  check(holdActive, "...then again after ten seconds, as it is above the cap");
+
+  printf("\nthe GiCar's own time limit\n");
+  machine(122, 97); gicarLimitMs = 70000;  // shorter than expected
+  setBrewMode(true); shot(30); run(39);
+  check(holdActive && timeouts == 0, "holding, as on 2026-12-24");
+  events.clear(); run(2.5);
+  check(timeouts == 1 && !holdActive && !signalToGicar && pumpBrightness == 255,
+        "the GiCar lets go, and within seconds so do we, with the dimmer open");
+  check(said("GiCar let go") && !strcmp(heatStateText(), "brew"), "...and it no longer says holding");
+  drainBoiler = true; run(10);
+  check(refills == 1, "...so it can refill the boiler");
+  gicarLimitMs = 150000;
+
+  machine(126, 97); setBrewMode(true); shot(30); run(200);
+  while (!(holdActive && testNowMs - signalChangedMs > 110000)) pass();
+  pumplessShot = 0; timeouts = 0; events.clear();
+  uint32_t lateBefore = lastShotId; int lateCount = shotCount;
+  shot(70, 0.5f);
+  run(8);
+  check(timeouts == 0, "a shot of 70 s that starts 110 s into a hold stays clear of the limit");
+  check(pumplessShot * 20 <= 600, "...the pump waits for its fresh signal for " + std::to_string(pumplessShot * 20) + " ms");
+  check(said("signal renewed") && said("pump request on throughout"), "...the history says so");
+  check(lastShotId == lateBefore + 1 && shotCount == lateCount + 1, "...and it is one shot, recorded once");
+
+  machine(126, 97); setBrewMode(true); shot(30); run(200);
+  while (!(holdActive && testNowMs - signalChangedMs > 80000 && testNowMs % 200 == 0)) pass();
+  events.clear(); shot(35); run(8);
+  std::string plain = recordOf(plainShot), renewed = recordOf(lastShotId);
+  int rowsOff = 0, lastRowOff = 0, row = 0;
+  for (size_t a = 0, b = 0; a < plain.size() && b < renewed.size(); row++)
+  {
+    size_t ea = plain.find('\n', a), eb = renewed.find('\n', b);
+    if (plain.substr(a, ea - a) != renewed.substr(b, eb - b)) { rowsOff++; lastRowOff = row; }
+    a = ea + 1; b = eb + 1;
+  }
+  check(said("signal renewed") && std::count(plain.begin(), plain.end(), '\n') == std::count(renewed.begin(), renewed.end(), '\n'),
+        "a normal shot late in a hold: its record is as long as any other");
+  int firstSample = std::count(plain.begin(), plain.begin() + plain.find("\ns,") + 1, '\n');
+  check(rowsOff > 0 && lastRowOff - firstSample <= 10,
+        "...and differs only in the pressure of the first two seconds: " + std::to_string(rowsOff) + " samples");
+
+  machine(126, 97); setBrewMode(true); shot(30); run(200);
+  while (!(holdActive && testNowMs - signalChangedMs > 110000)) pass();
+  recipeModeEnabled = false; leverUp = true; run(2);
+  check(pumpBrightness == 255 && signalToGicar, "without a recipe that shot gets full power too");
+  leverUp = false; run(2); recipeModeEnabled = true;
+
+  machine(126, 97); setBrewMode(true); shot(30); run(200);
+  while (!(holdActive && testNowMs - signalChangedMs > 110000)) pass();
+  long closedBefore = pumpAgainstClosedGroup;
+  leverUp = true; run(0.3); leverUp = false; run(5);
+  check(pumpAgainstClosedGroup == closedBefore && !dimmerBlocked && pumpBrightness == 255,
+        "a lever only flicked up and down leaves a stock machine");
 
   machine(120, 99); setBrewMode(true); shot(30); run(5);
   dimmerShorted = true; long before = pumpAgainstClosedGroup;
@@ -287,7 +366,11 @@ int main()
   warmingUp = true; setBrewMode(true);
   double hot = hottest(20 * 60);
   check(hot > 137, "the cold start is left alone");
-  check(boosts == 0 && said("hold: boost"), "the boost after it is not");
+  run(20 * 60);
+  double late = hottest(3 * 60);
+  // From 138 °C at 1 °C a minute it is not at the cap yet. A boost would have
+  // taken it back to 126-128.
+  check(said("hold: boost") && late < 124, "the boost after it is not: down to " + std::to_string(late) + " C");
   machine(80, 70);
   setBrewMode(true);
   shot(3); run(90);
