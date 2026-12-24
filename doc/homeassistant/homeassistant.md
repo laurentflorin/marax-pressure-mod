@@ -239,6 +239,12 @@ temperature, and which home tile it is on.
   name when it is first saved, and stays the same if the recipe is renamed
   later.
 
+- **Beans** holds what is known about the coffee: roaster, origin, roast level,
+  dates, and what the roaster recommends. None of it changes how a shot runs.
+  The list shows how long ago the beans were roasted. **New bag** clears both
+  dates and counts the bag; everything else stays. See
+  [the file format](../recipes/recipes.md#bean-details).
+
 Nothing reaches the machine until **Save**. A save and a tile change are sent
 one after the other, each waiting for the machine's answer.
 

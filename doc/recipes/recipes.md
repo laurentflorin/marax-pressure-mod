@@ -158,6 +158,26 @@ and kept by the recipe card, so a note added by hand survives an edit.
 A recipe that fails to parse — no curve, or points out of order — is left out
 of the list entirely, so it can never end up on a home tile.
 
+### Bean details
+
+Notes about the coffee itself, all optional. The machine ignores them: they
+change neither the shot nor the [remembered time](#without-the-scale). They are
+copied into every [shot record](shots.md), so shots can be compared later.
+
+| Key | Value |
+| --- | --- |
+| `bean_roaster`, `bean_origin`, `bean_variety`, `bean_process` | Text |
+| `bean_roast` | `light`, `medium-light`, `medium`, `medium-dark` or `dark` |
+| `bean_robusta` | Percent |
+| `bean_roasted`, `bean_opened` | Dates, `2026-12-24` |
+| `bean_decaf`, `bean_frozen`, `prep_spray` | `yes`, or left out. The last one: beans sprayed with water before grinding |
+| `bean_bag` | Which bag of this coffee it is, left out for the first |
+| `roaster_dose`, `roaster_yield`, `roaster_time`, `roaster_temp` | What the roaster recommends: grams, grams, seconds (`28` or `25-30`), °C |
+
+One line may be 127 bytes long, key included, and the whole recipe 1023; an
+umlaut counts as two. The firmware refuses a recipe over either limit, so the
+recipe card checks both before saving.
+
 ### The pressure curve
 
 The curve is a **polyline**. Each point anchors a target pressure at an
@@ -220,4 +240,4 @@ The recipe parser, the curve maths, the home-tile text and the tile file are
 tested on the host, and the recipe card is checked against the firmware: every
 example recipe and built-in starting curve is read by both, field by field and
 curve sample by curve sample, and must read back identically after the card
-has saved it.
+has saved it. The length limits are tried against the firmware's parser too.

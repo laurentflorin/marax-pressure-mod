@@ -6,6 +6,7 @@
  * grinder setting, dose, yield, temperature switch position and its own
  * pressure curve. Up to three of them can be put on the machine's home screen,
  * where a tap sets the machine up for that recipe and opens the brew page.
+ * Details of the beans can be noted in the same file; the machine ignores them.
  *
  * It talks to the firmware over MQTT directly, and the body it sends is the
  * CSV the firmware writes to the card, so what is edited here is byte for byte
@@ -44,6 +45,34 @@ const YIELD_MAX = 150;          // RECIPE_YIELD_MAX_G
 const NONE_OPTION = "(none)";   // RECIPE_NONE_OPTION
 const COMMAND_TIMEOUT_MS = 8000;
 const TEMPERATURES = ["0", "I", "II"];
+const BODY_MAX_BYTES = 1023;    // RECIPE_BODY_MAX_LEN - 1
+const LINE_MAX_BYTES = 127;     // RECIPE_LINE_MAX_LEN - 1, the key included
+
+// What is known about the coffee itself. The firmware ignores these keys, so
+// they never change how a shot runs; they are kept for comparing shots later.
+// In the order they are written to the file. Yes/no keys are only written
+// when they are ticked. The roaster_ keys hold what the roaster recommends and
+// set nothing in the recipe.
+const BEAN_FIELDS = [
+  { key: "bean_roaster", label: "Roaster", type: "text" },
+  { key: "bean_origin", label: "Origin", type: "text" },
+  { key: "bean_variety", label: "Variety", type: "text", placeholder: "e.g. Geisha" },
+  { key: "bean_process", label: "Process", type: "text", options: ["washed", "natural", "honey", "anaerobic"] },
+  { key: "bean_roast", label: "Roast", type: "select",
+    options: ["light", "medium-light", "medium", "medium-dark", "dark"] },
+  { key: "bean_robusta", label: "Robusta", type: "number", suffix: "%", min: 0, max: 100 },
+  { key: "bean_decaf", label: "Decaf", type: "check" },
+  { key: "bean_roasted", label: "Roasted", type: "date" },
+  { key: "bean_opened", label: "Opened", type: "date" },
+  { key: "bean_frozen", label: "Beans frozen", type: "check" },
+  { key: "prep_spray", label: "Sprayed before grinding", type: "check" },
+  { key: "bean_bag" },            // counted by the New bag button
+  { key: "roaster_dose", label: "Dose", type: "number", suffix: "g", min: 1, max: DOSE_MAX },
+  { key: "roaster_yield", label: "Yield", type: "number", suffix: "g", min: 1, max: YIELD_MAX },
+  { key: "roaster_time", label: "Time", type: "text", suffix: "s", placeholder: "25-30", short: true },
+  { key: "roaster_temp", label: "Water", type: "number", suffix: "°C", min: 60, max: 100 },
+];
+const BEAN_KEYS = new Set(BEAN_FIELDS.map((field) => field.key));
 
 // Curves a new recipe can start from, besides the other recipes. Each is only
 // a starting point: the copy in the recipe is edited freely afterwards.
@@ -119,7 +148,7 @@ function normaliseTemp(value) {
  * survives an edit here.
  */
 function parseRecipeCsv(text) {
-  const recipe = { name: "", grind: "", dose: 0, yield: 0, temp: "", points: [], extra: [] };
+  const recipe = { name: "", grind: "", dose: 0, yield: 0, temp: "", bean: {}, points: [], extra: [] };
   for (const rawLine of stripBom(text).split("\n")) {
     const line = rawLine.trim();
     if (line === "" || line.startsWith("#")) continue;
@@ -137,6 +166,8 @@ function parseRecipeCsv(text) {
       recipe.yield = clamp(parseFloat(valueAfterKey(line)) || 0, 0, YIELD_MAX);
     } else if (key === "temp") {
       recipe.temp = normaliseTemp(valueAfterKey(line));
+    } else if (BEAN_KEYS.has(key)) {
+      if (valueAfterKey(line) !== "") recipe.bean[key] = valueAfterKey(line);
     } else {
       recipe.extra.push(line);
     }
@@ -151,6 +182,9 @@ function formatRecipeCsv(recipe) {
   if (recipe.dose > 0) out += "dose," + recipe.dose.toFixed(1) + "\n";
   if (recipe.yield > 0) out += "yield," + recipe.yield.toFixed(1) + "\n";
   if (recipe.temp !== "") out += "temp," + recipe.temp + "\n";
+  for (const { key } of BEAN_FIELDS) {
+    if (recipe.bean && recipe.bean[key]) out += key + "," + recipe.bean[key] + "\n";
+  }
   for (const line of recipe.extra) out += line + "\n";
   for (const point of recipe.points) {
     out += "point," + point.t.toFixed(1) + "," + point.p.toFixed(1) +
@@ -223,6 +257,73 @@ function recipeSummary(recipe) {
   if (recipe.grind) parts.push("grind " + recipe.grind);
   if (recipe.temp) parts.push("temp " + recipe.temp);
   return parts.join(" · ");
+}
+
+// Whole days from a date as the file stores it (2026-12-24) to today, or null
+// when it is not one. Counted by calendar, so the clock change does not matter.
+function daysSince(date, now) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date || "");
+  if (!match) return null;
+  const then = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  return Math.round((Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) - then) / 86400000);
+}
+
+function beanSummary(bean, now) {
+  const parts = [];
+  const days = daysSince(bean.bean_roasted, now);
+  if (days === 0) parts.push("roasted today");
+  else if (days > 0) parts.push("roasted " + days + (days === 1 ? " day ago" : " days ago"));
+  if (bean.bean_frozen === "yes") parts.push("frozen");
+  if (bean.bean_decaf === "yes") parts.push("decaf");
+  return parts.join(" · ");
+}
+
+function bagNumber(bean) {
+  return Math.max(1, parseInt(bean.bean_bag, 10) || 1);
+}
+
+// A new bag of the same coffee: the dates start again, everything else holds.
+function startNewBag(bean) {
+  bean.bean_bag = String(bagNumber(bean) + 1);
+  delete bean.bean_roasted;
+  delete bean.bean_opened;
+}
+
+// What is wrong with the bean details, or "" when they can be saved.
+function checkBeans(bean, now) {
+  for (const { key, label, type, min, max } of BEAN_FIELDS) {
+    if (type !== "number" || !bean[key]) continue;
+    const value = Number(bean[key]);
+    if (!(value >= min && value <= max)) {
+      return "error: " + (key.startsWith("roaster_") ? "the roaster's " : "") + label +
+             " must be between " + min + " and " + max;
+    }
+  }
+  if (bean.roaster_time && !/^\d+(\.\d+)?(-\d+(\.\d+)?)?$/.test(bean.roaster_time)) {
+    return "error: the roaster's Time must be seconds, such as 28 or 25-30";
+  }
+  const roasted = daysSince(bean.bean_roasted, now);
+  const opened = daysSince(bean.bean_opened, now);
+  if (roasted !== null && roasted < 0) return "error: the roast date is in the future";
+  if (opened !== null && opened < 0) return "error: the opening date is in the future";
+  if (roasted !== null && opened !== null && opened > roasted) {
+    return "error: the bag was opened before it was roasted";
+  }
+  return "";
+}
+
+// The firmware refuses a whole recipe over one long line, so the card says
+// which one it is before anything is sent.
+function checkSize(csv) {
+  for (const line of csv.split("\n")) {
+    if (byteLength(line) <= LINE_MAX_BYTES) continue;
+    const key = line.split(",")[0];
+    const field = BEAN_FIELDS.find((f) => f.key === key);
+    return "error: " + (field ? field.label : "the line '" + key + "'") + " is too long";
+  }
+  const size = byteLength(csv);
+  return size <= BODY_MAX_BYTES ? "" : "error: the recipe is " + (size - BODY_MAX_BYTES) +
+    " characters too long for the machine — shorten the bean details";
 }
 
 function svg(tag, attributes) {
@@ -661,7 +762,7 @@ class MaraxRecipeCard extends HTMLElement {
   _newRecipe() {
     // A flat 9 bar shot to start from; "Replace the curve with…" offers others.
     const points = JSON.parse(JSON.stringify(STARTER_CURVES[0].points));
-    const recipe = { name: "New recipe", grind: "", dose: 18, yield: 36, temp: "", points, extra: [] };
+    const recipe = { name: "New recipe", grind: "", dose: 18, yield: 36, temp: "", bean: {}, points, extra: [] };
     this._edit = { stem: "", isNew: true, recipe, savedCsv: "", slot: 0, savedSlot: 0 };
     this._loadEditor();
   }
@@ -695,7 +796,7 @@ class MaraxRecipeCard extends HTMLElement {
     if (!(r.yield >= 1 && r.yield <= YIELD_MAX)) return "error: the yield must be between 1 and " + YIELD_MAX + " g";
     if (!(r.dose >= 0 && r.dose <= DOSE_MAX)) return "error: the dose must be between 0 and " + DOSE_MAX + " g";
     if (r.points.length < 2) return "error: the curve needs at least two points";
-    return "";
+    return checkBeans(r.bean, new Date()) || checkSize(formatRecipeCsv(r));
   }
 
   _save() {
@@ -832,6 +933,8 @@ class MaraxRecipeCard extends HTMLElement {
       if (stem === this._active) title.appendChild(element("span", "chip active", "Active"));
       text.appendChild(title);
       text.appendChild(element("div", "summary", recipeSummary(recipe)));
+      const beans = beanSummary(recipe.bean, new Date());
+      if (beans) text.appendChild(element("div", "summary", beans));
       text.addEventListener("click", () => {
         if (this._dirty() && !window.confirm("Discard the unsaved changes?")) return;
         this._openEditor(stem);
@@ -859,6 +962,7 @@ class MaraxRecipeCard extends HTMLElement {
     this._doseField.value = r.dose > 0 ? r.dose.toFixed(1) : "";
     this._yieldField.value = r.yield > 0 ? r.yield.toFixed(1) : "";
     this._updateRatioField();
+    this._loadBeanFields();
     this._curveEditor.setPoints(r.points);
     this._templateSelect.value = "";
     this._render();
@@ -867,6 +971,98 @@ class MaraxRecipeCard extends HTMLElement {
   _updateRatioField() {
     const r = this._edit.recipe;
     this._ratioField.value = r.dose > 0 && r.yield > 0 ? (r.yield / r.dose).toFixed(2) : "";
+  }
+
+  _loadBeanFields() {
+    const bean = this._edit.recipe.bean;
+    for (const { key, type } of BEAN_FIELDS) {
+      const input = this._beanInputs[key];
+      if (!input) continue;
+      if (type === "check") input.checked = bean[key] === "yes";
+      else input.value = bean[key] || "";
+    }
+  }
+
+  // One bean detail, wired to the recipe being edited. What a file holds that
+  // the input cannot show stays in the recipe until the input is changed.
+  _beanInput(field) {
+    const input = element(field.type === "select" ? "select" : "input");
+    if (field.type === "select") {
+      for (const value of [""].concat(field.options)) {
+        const option = element("option", "", value || "–");
+        option.value = value;
+        input.appendChild(option);
+      }
+    } else {
+      input.type = field.type === "check" ? "checkbox" : field.type;
+    }
+    if (field.type === "number") {
+      input.step = "any";
+      input.min = String(field.min);
+      input.max = String(field.max);
+    }
+    if (field.type === "number" || field.short) input.className = "short";
+    if (field.placeholder) input.placeholder = field.placeholder;
+    if (field.type === "text" && field.options) {
+      const list = element("datalist");
+      list.id = field.key + "_options";
+      for (const value of field.options) {
+        const option = element("option");
+        option.value = value;
+        list.appendChild(option);
+      }
+      this._beans.appendChild(list);
+      input.setAttribute("list", list.id);
+    }
+    input.addEventListener(field.type === "text" || field.type === "number" ? "input" : "change", () => {
+      const bean = this._edit.recipe.bean;
+      let value = field.type === "check" ? (input.checked ? "yes" : "") : cleanText(input.value).trim();
+      if (field.key === "roaster_time") value = value.replace(/\s*[-–—]\s*/g, "-");
+      if (value) bean[field.key] = value;
+      else delete bean[field.key];
+      this._edited();
+    });
+    this._beanInputs[field.key] = input;
+    return this._field(field.label, input, field.suffix);
+  }
+
+  _buildBeans() {
+    this._beanInputs = {};
+    this._beans = element("details", "beans");
+    const heading = element("summary", "", "Beans");
+    this._beansNote = element("span", "muted");
+    heading.appendChild(this._beansNote);
+    this._beans.appendChild(heading);
+
+    const rows = [
+      ["bean_roaster", "bean_origin", "bean_variety", "bean_process"],
+      ["bean_roast", "bean_robusta", "bean_decaf"],
+      ["bean_roasted", "bean_opened"],
+      ["bean_frozen", "prep_spray"],
+      ["roaster_dose", "roaster_yield", "roaster_time", "roaster_temp"],
+    ];
+    for (const keys of rows) {
+      if (keys[0] === "roaster_dose") {
+        this._beans.appendChild(element("div", "hint",
+          "What the roaster recommends. It is only noted here and does not change the recipe."));
+      }
+      const row = element("div", "row");
+      for (const key of keys) row.appendChild(this._beanInput(BEAN_FIELDS.find((f) => f.key === key)));
+      if (keys[0] === "bean_roasted") {
+        this._bagButton = element("button", "", "New bag");
+        this._bagButton.title = "Same coffee, new bag: clears both dates and counts the bag";
+        this._bagButton.addEventListener("click", () => {
+          startNewBag(this._edit.recipe.bean);
+          this._loadBeanFields();
+          this._edited();
+        });
+        row.appendChild(this._bagButton);
+        this._bagLabel = element("span", "slot-hint");
+        row.appendChild(this._bagLabel);
+      }
+      this._beans.appendChild(row);
+    }
+    this._editor.appendChild(this._beans);
   }
 
   _renderEditorState() {
@@ -885,6 +1081,9 @@ class MaraxRecipeCard extends HTMLElement {
     for (const button of this._slotButtons) {
       button.classList.toggle("on", Number(button.dataset.value) === edit.slot);
     }
+
+    this._beansNote.textContent = beanSummary(edit.recipe.bean, new Date());
+    this._bagLabel.textContent = "Bag " + bagNumber(edit.recipe.bean);
 
     const occupant = edit.slot > 0 ? this._home[edit.slot - 1] : "";
     this._slotHint.textContent = occupant && occupant !== edit.stem
@@ -984,6 +1183,10 @@ class MaraxRecipeCard extends HTMLElement {
       .segmented button:last-child { border-radius: 0 6px 6px 0; }
       .segmented button.on { background: var(--primary-color); color: var(--text-primary-color, #fff); border-color: transparent; }
       .slot-hint { font-size: 0.85em; color: var(--secondary-text-color); }
+      .beans { margin-top: 14px; }
+      .beans summary { cursor: pointer; font-weight: 500; color: var(--primary-text-color); }
+      .beans summary .muted { font-weight: 400; font-size: 0.9em; margin-left: 10px; }
+      .beans .row { gap: 8px 14px; }
       .curve-head { display: flex; align-items: center; gap: 8px; margin-top: 16px; }
       .curve-head h3 { margin: 0; flex: 1; }
       svg { width: 100%; height: auto; touch-action: none; display: block; margin-top: 6px; }
@@ -1111,6 +1314,8 @@ class MaraxRecipeCard extends HTMLElement {
     this._slotHint = element("span", "slot-hint");
     slotRow.appendChild(this._slotHint);
     this._editor.appendChild(slotRow);
+
+    this._buildBeans();
 
     const curveHead = element("div", "curve-head");
     curveHead.appendChild(element("h3", "", "Pressure curve"));

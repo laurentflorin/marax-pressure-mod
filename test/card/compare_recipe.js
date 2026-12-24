@@ -14,8 +14,10 @@ const cardSource = fs.readFileSync("homeassistant/marax-recipe-card.js", "utf8")
 
 // Everything above the first class is dependency-free helper code.
 const helpers = cardSource.slice(0, cardSource.indexOf("class CurveEditor"));
-const { parseRecipeCsv, formatRecipeCsv, curveVertices, stemForName, STARTER_CURVES } =
-  new Function(helpers + "\nreturn { parseRecipeCsv, formatRecipeCsv, curveVertices, stemForName, STARTER_CURVES };")();
+const { parseRecipeCsv, formatRecipeCsv, curveVertices, stemForName, STARTER_CURVES,
+        BEAN_FIELDS, daysSince, beanSummary, startNewBag, checkBeans, checkSize } =
+  new Function(helpers + "\nreturn { parseRecipeCsv, formatRecipeCsv, curveVertices, stemForName, STARTER_CURVES, " +
+    "BEAN_FIELDS, daysSince, beanSummary, startNewBag, checkBeans, checkSize };")();
 
 function cardCurveAt(points, t) {
   const vertices = curveVertices(points);
@@ -60,6 +62,11 @@ const recipes = {
     "﻿name,  Padded  \r\ngrind,  3 \r\ntemp, II \r\npoint,0,3\r\npoint,9,6\r\n",
   "unknown keys are carried along":
     "name,Notes\nnote,from the roaster's card\npoint,0,4,ramp\npoint,20,9,jump\n",
+  "bean and roaster details":
+    "name,Java Natural\ngrind,2\ndose,20\nyield,40\ntemp,I\nbean_roaster,Kaffee, Tee & Söhne\n" +
+    "bean_origin,Java\nbean_process,natural\nbean_roast,light\nbean_roasted,2026-12-01\nbean_decaf,yes\n" +
+    "roaster_dose,18\nroaster_yield,36\nroaster_time,25-30\nroaster_temp,93\n" +
+    "point,0,3,ramp\npoint,5,0,jump\npoint,15,8,jump\npoint,40,6,ramp\n",
 };
 for (const file of fs.readdirSync("sd_card_examples/recipes").filter((f) => f.endsWith(".csv"))) {
   recipes["shipped: " + file] = fs.readFileSync("sd_card_examples/recipes/" + file, "utf8");
@@ -90,6 +97,68 @@ for (const [label, csv] of Object.entries(recipes)) {
   const again = execFileSync(dumpRecipe, { input: rewritten, encoding: "utf8" });
   report(again === dumped, `${label} survives a save`.padEnd(48));
 }
+
+// ── Bean details ───────────────────────────────────────────────────────────
+console.log("\nbean details");
+const firmwareAccepts = (csv) => {
+  try {
+    execFileSync(dumpRecipe, { input: csv, encoding: "utf8", stdio: ["pipe", "pipe", "ignore"] });
+    return true;
+  } catch (error) {
+    return false;
+  }
+};
+const today = new Date(2026, 11, 24, 0, 30);   // just past midnight, local time
+const beans = parseRecipeCsv(recipes["bean and roaster details"]).bean;
+report(beans.bean_roaster === "Kaffee, Tee & Söhne", "a comma in the roaster's name is kept");
+report(parseRecipeCsv(formatRecipeCsv(parseRecipeCsv(recipes["bean and roaster details"]))).bean.roaster_time === "25-30",
+  "details survive a save");
+report(formatRecipeCsv(parseRecipeCsv(recipes["full recipe"])) === recipes["full recipe"],
+  "a recipe without details is written as before");
+report(daysSince("2026-12-24", today) === 0 && daysSince("2026-12-23", today) === 1, "days are counted by calendar");
+report(daysSince("2026-03-28", new Date(2026, 2, 30, 0, 30)) === 2, "...also over the clock change");
+report(daysSince("soon", today) === null && daysSince(undefined, today) === null, "...and only from a real date");
+report(beanSummary(beans, today) === "roasted 23 days ago · decaf", "summary in the list", beanSummary(beans, today));
+report(beanSummary({}, today) === "", "no details, no summary");
+
+const nextBag = { ...beans, bean_opened: "2026-12-05" };
+startNewBag(nextBag);
+report(nextBag.bean_bag === "2" && !nextBag.bean_roasted && !nextBag.bean_opened && nextBag.bean_origin === "Java",
+  "a new bag clears both dates and nothing else");
+startNewBag(nextBag);
+report(nextBag.bean_bag === "3", "...and keeps counting");
+
+report(checkBeans(beans, today) === "", "good details pass");
+for (const [label, bad] of Object.entries({
+  "robusta over 100 %": { bean_robusta: "120" },
+  "a roaster dose over the machine's limit": { roaster_dose: "60" },
+  "a time that is not seconds": { roaster_time: "half a minute" },
+  "a roast date in the future": { bean_roasted: "2026-12-25" },
+  "opened before roasted": { bean_roasted: "2026-12-10", bean_opened: "2026-12-01" },
+})) {
+  report(/^error/.test(checkBeans(bad, today)), "refused: " + label, checkBeans(bad, today));
+}
+
+// The limits are the firmware's. A line or a body the card lets through must
+// be one the machine accepts, and the first it refuses must be refused here.
+const withOrigin = (text) => formatRecipeCsv({ ...parseRecipeCsv(recipes["full recipe"]), bean: { bean_origin: text } });
+const room = 127 - "bean_origin,".length;
+report(checkSize(withOrigin("x".repeat(room))) === "" && firmwareAccepts(withOrigin("x".repeat(room))),
+  "the longest line is accepted by both");
+report(/Origin is too long/.test(checkSize(withOrigin("x".repeat(room + 1)))) && !firmwareAccepts(withOrigin("x".repeat(room + 1))),
+  "one more is refused by both");
+report(checkSize(withOrigin("ö".repeat(room / 2 + 1))) !== "", "umlauts count as two");
+const everything = {
+  name: "x".repeat(31), grind: "x".repeat(15), dose: 20, yield: 40, temp: "II", extra: [],
+  bean: Object.fromEntries(BEAN_FIELDS.map((f) => [f.key, f.type === "text" ? "x".repeat(20) : "2026-12-24"])),
+  points: Array.from({ length: 16 }, (_, i) => ({ t: 100 + i, p: 10, jump: true })),
+};
+const everythingCsv = formatRecipeCsv(everything);
+report(checkSize(everythingCsv) === "" && firmwareAccepts(everythingCsv),
+  "every detail and the longest curve fit together", Buffer.byteLength(everythingCsv) + " of 1023 bytes");
+everything.bean.bean_origin = everything.bean.bean_roaster = everything.bean.bean_variety = "x".repeat(110);
+report(/too long for the machine/.test(checkSize(formatRecipeCsv(everything))), "a body over the limit is refused",
+  checkSize(formatRecipeCsv(everything)));
 
 // ── Starting curves ────────────────────────────────────────────────────────
 // A starter the firmware rejected — too many points, out of order — would
