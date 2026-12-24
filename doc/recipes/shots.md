@@ -85,11 +85,12 @@ note,bit sharp
 | `balance` | -2 sour to +2 bitter or dry, 0 just right. Left out for "can't tell" |
 | `body` | -2 thin to +2 heavy, the same way |
 | `dose`, `grind` | What was really used, if it differed from the recipe |
-| `exclude` | `1` to keep the shot out of learning |
+| `exclude` | `1` to keep the shot out of learning. Such a shot needs no verdict and is never the best |
 | `note` | Free text |
 
 The controller only checks that the shot exists and that the text is under 1024
-bytes. Topics are listed in the
+bytes. Ratings are given on the
+[shot card](../homeassistant/homeassistant.md#the-shot-card). Topics are in the
 [Home Assistant docs](../homeassistant/homeassistant.md#shot-records).
 
 ## The brew log: `/logs/brews.csv`
@@ -97,7 +98,9 @@ bytes. Topics are listed in the
 One line per shot weighed by the scale, with or without a recipe, flushes
 included. It is there to compare the fixed stop offsets with what landed in the
 cup (`extra_weight`). `timestamp_ms` counts from when the controller was
-switched on.
+switched on. `brew_time_s` runs until the lever went down if that happened
+before the weight had settled, and otherwise until the pump stopped; the shot
+record has both times.
 
 ## Testing
 

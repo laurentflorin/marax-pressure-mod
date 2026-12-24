@@ -177,6 +177,8 @@ data:
 
 `homeassistant/marax-recipe-card.js` in this repository is a self-contained
 Lovelace card — no HACS, no build step, no external dependencies.
+`marax-shot-card.js`, [described below](#the-shot-card), is installed the same
+way.
 
 **1. Find the config directory.** In a Docker install it is the host folder
 mapped to `/config`:
@@ -252,6 +254,43 @@ The card reads MQTT through Home Assistant's websocket API, which is
 **available to admin users only** — a non-admin will see a subscribe error
 instead of the recipes.
 
+### The shot card
+
+`homeassistant/marax-shot-card.js` shows the last 20 shots by recipe. Install it
+like the recipe card: copy it to `<config>/www/`, add `/local/marax-shot-card.js`
+as a resource, and put it on a dashboard:
+
+```yaml
+type: custom:marax-shot-card
+# grind_entity: sensor.grinder_grind_position   # pre-fills the grind used
+# prefix: marax    # only if you changed the MQTT topic prefix
+```
+
+It opens on the latest shot, ready to rate:
+
+- **Worse, same or better** compares it with the best shot of the same recipe so
+  far. The first rated shot of a recipe has nothing to compare with and becomes
+  the best one.
+- **Balance** and **Body** describe the taste. *Can't tell* is a fine answer.
+- **Dose used** and **Grind used** start with the recipe's values. Change them if
+  you used something else.
+- **Don't learn from this shot** keeps it out of the comparison: a spilled cup, a
+  wrong basket, water only.
+
+Below are the curves, with the best shot laid over them, and the earlier shots
+of the recipe. Tap one to see or rate it. Its numbers:
+
+| Number | Meaning |
+| --- | --- |
+| Time | Lever up to pump off |
+| First drip | When the cup had gained 1 g |
+| Flow | Average after the first drip, only while the curve asks for pressure. A pause in the curve does not count |
+| Pressure | Average over the same time, and the highest value |
+| After the stop | What still ran into the cup once the pump was off |
+
+The flow curve is averaged over two seconds, because the scale reports in steps.
+Like the recipe card, it works for admin users only.
+
 ### Coming from profiles
 
 Earlier versions kept pressure profiles in `/profiles` and had a profile
@@ -269,7 +308,7 @@ done
 
 ## A ready-made dashboard
 
-`homeassistant/dashboard.yaml` in this repository is a complete three-view
+`homeassistant/dashboard.yaml` in this repository is a complete four-view
 dashboard. Paste it into **Settings → Dashboards → *your dashboard* → ⋮ Edit →
 ⋮ Raw configuration editor**, replacing what is there.
 
@@ -277,14 +316,15 @@ dashboard. Paste it into **Settings → Dashboards → *your dashboard* → ⋮ 
 | --- | --- |
 | Machine | Brew and steam gauges, power and heating tiles, shot count, the selected recipe and the brew-by-recipe switch, a fast-heat countdown that appears only while it is running, and a three-hour temperature graph |
 | Recipes | The recipe card and the result of the last recipe command |
+| Shots | The shot card |
 | Diagnostics | Every entity in plain rows, plus a reference table of the MQTT topics |
 
 The Machine view leads with two conditional banners, because "no reading" has
 two quite different causes here: the controller being offline (everything
 unavailable, via the MQTT last will) and the machine simply being switched off
 (temperatures unavailable by design, so they cannot drag the history graph down
-to 0 °C). Only the Recipes view needs the custom card; everything else is
-built-in cards.
+to 0 °C). Only the Recipes and Shots views need the custom cards; everything else
+is built-in cards.
 
 The entity IDs assume Home Assistant slugged the device as `mara_x` — for
 example `sensor.mara_x_brew_temperature`. Check yours under **Developer Tools →

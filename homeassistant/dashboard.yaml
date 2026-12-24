@@ -4,9 +4,10 @@
 # Paste the whole file into a dashboard's raw configuration editor:
 #   Settings → Dashboards → (your dashboard) → ⋮ → Edit → ⋮ → Raw configuration editor
 #
-# The recipes view needs marax-recipe-card.js registered as a resource first —
-# see doc/homeassistant/homeassistant.md. Everything else uses built-in cards
-# only, so the rest of the dashboard still works if that card is missing.
+# The recipes and shots views need marax-recipe-card.js and marax-shot-card.js
+# registered as resources first — see doc/homeassistant/homeassistant.md.
+# Everything else uses built-in cards only, so the rest of the dashboard still
+# works if those cards are missing.
 #
 # Entity IDs assume Home Assistant slugged the device as `mara_x`. Check under
 # Developer Tools → States with the filter `mara_x`; if yours differ (a repeated
@@ -190,6 +191,15 @@ views:
 
           The grind and the temperature switch are guidance only: the
           controller cannot turn either of them.
+
+  # ────────────────────────────────────────────────────────────────────────
+  - title: Shots
+    path: shots
+    icon: mdi:chart-line
+    cards:
+      - type: custom:marax-shot-card
+        title: Shots
+        # grind_entity: sensor.grinder_grind_position   # pre-fills the grind used
 
   # ────────────────────────────────────────────────────────────────────────
   - title: Diagnostics
