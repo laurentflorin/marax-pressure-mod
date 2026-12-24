@@ -66,7 +66,7 @@ static bool POWER_ON = false;
 static bool cleaningModeActive = false;
 static bool cleaningRunActive = false;
 static int steamTemp = 0;
-static bool dimmerBlocked = false;
+static bool dimmerBlocked = false, flushActive = false;
 static uint8_t pumpBrightness = 255;
 static int setPumpBrightnessCalls = 0;
 static void setPumpBrightness(uint8_t b) {

@@ -8,8 +8,10 @@ next to it.
 - **Recorded:** every shot with a recipe in charge that ran the pump for at least
   10 seconds, with or without the scale. A choked shot counts, even with an
   empty cup.
-- **Not recorded:** cleaning runs, shots with *Brew by recipe* off, and shorter
-  flushes. Without an SD card nothing is recorded, and the shot is unaffected.
+- **Not recorded:** cleaning runs, [flushes started from the home
+  screen](../build/build.md#flush), shots with *Brew by recipe* off, and
+  anything shorter. A longer flush without the tap on the tile looks like a
+  choked shot and is recorded. Without an SD card nothing is recorded, and the shot is unaffected.
 
 While the lever is up, a record exists in memory only. It is written after the
 lever comes down and the weight has settled, so switching the machine off in the
@@ -95,8 +97,8 @@ bytes. Ratings are given on the
 
 ## The brew log: `/logs/brews.csv`
 
-One line per shot weighed by the scale, with or without a recipe, flushes
-included. It is there to compare the fixed stop offsets with what landed in the
+One line per shot weighed by the scale, with or without a recipe. Flushes started
+from the home screen are left out, others are included. It is there to compare the fixed stop offsets with what landed in the
 cup (`extra_weight`). `timestamp_ms` counts from when the controller was
 switched on. `brew_time_s` runs until the lever went down if that happened
 before the weight had settled, and otherwise until the pump stopped; the shot

@@ -1,6 +1,7 @@
 // Stand-ins for everything around the shot recording: the clock, the scale, the
 // SD card, NVS, MQTT and the display.
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -41,12 +42,23 @@ static SerialStub Serial;
 // ── Lever, pump and pressure ──────────────────────────────────────────────
 static bool leverUp = false;
 static bool brewActive = false;
+using std::max;
 #ifdef REAL_HEAT_CONTROL  // test/heat_control lifts these out of the sketch too
 bool brewState();
 void setPumpBrightness(uint8_t brightness);
 void resumeIdleBoilerFill();
+extern bool flushActive;
+extern unsigned long flushArmedMs, lastShotEndMs, flushEndMs;
+void beginFlush();
+void serviceFlush();
+void endFlush();
 #else
 static bool brewState() { return leverUp; }
+static bool flushActive = false;  // never here, see test/heat_control
+static unsigned long flushArmedMs = 0, lastShotEndMs = 0, flushEndMs = 0;
+static void beginFlush() {}
+static void serviceFlush() {}
+static void endFlush() {}
 #endif
 static bool readRawBrewSwitchOn() { return leverUp; }
 

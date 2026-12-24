@@ -173,6 +173,9 @@ void handleHomeTileTap();
 void handleRecipeModeTap();
 void handleHeatModeTap();
 void updateHeatTileUi();
+void beginFlush();
+void serviceFlush();
+void endFlush();
 void buildHeatTileText(char *out, size_t outLen);
 const char *heatStateText();
 void setBrewMode(bool on);
@@ -297,8 +300,8 @@ int steamTargetTemp = 0;
 int maraxMode = 0;
 int fastHeatingCountDown = 0;
 bool heatingElementOn = false;
-// Last field of the frame. Other projects read it as "the GiCar runs the pump";
-// not confirmed on this machine yet.
+// Last field of the frame: the GiCar runs the pump for a shot. A boiler refill
+// does not show here, see gicarRefilling().
 bool gicarPumpOn = false;
 // The last whole frame, and when it came. Control decisions need a recent one.
 char lastMaraxFrame[numCharsSerialMarax] = "";
@@ -857,6 +860,40 @@ const float HOLD_PRESSURE_JUMP_BAR = 3.0f;
 const int HOLD_PRESSURE_SLOTS = 4;
 const unsigned long HOLD_PRESSURE_SLOT_MS = 500;
 const unsigned long HOLD_PRESSURE_SETTLE_MS = 2000;
+
+// Flush. At rest the HX probe shows 92-93 °C. When it is far above that in brew
+// mode, the tile offers a flush: after a tap the next lever pull only runs until
+// the HX has cooled down, and is not a shot. It has to be asked for. A flush
+// looks just like a choked shot, and a real one must never be cut off or go
+// unrecorded because of a guess.
+const int FLUSH_OFFER_HX_C = 98;
+const int FLUSH_AIM_HX_C = 93;
+// The probe is far too slow to end a flush: on 2026-12-24 it still showed the
+// old 106 °C after ten seconds of water and then took a minute or two to come
+// down. So the pump runs for a time that follows from how hot the HX was. The
+// 10 s took about 10 °C off, 4 s about 4 °C. Rather too short than too long: if
+// it was not enough, the tile offers another one. The "flush result" event shows
+// what to change.
+const unsigned long FLUSH_MS_PER_C = 1000;
+const unsigned long FLUSH_MIN_MS = 2000;
+const unsigned long FLUSH_MAX_MS = 25000;
+const int FLUSH_STOP_HX_C = 96;             // the probe is down already: stop. Also: no offer any more
+const unsigned long FLUSH_SETTLE_MS = 120000;  // until the probe shows what the flush did
+const unsigned long FLUSH_ARMED_MS = 60000; // the tap counts for this long
+// Right after a shot the probe is hot anyway, and the tile is needed for steam.
+const unsigned long FLUSH_AFTER_SHOT_MS = 3UL * 60UL * 1000UL;
+
+bool flushOffered = false;         // too hot, the tile says so
+unsigned long flushArmedMs = 0;    // the next lever pull is a flush, 0 = it is a shot
+bool flushActive = false;          // from the lever going up to it coming down
+bool flushPumpOn = false;
+unsigned long flushStartMs = 0;
+unsigned long flushFrameMs = 0;
+int flushReadings = 0;             // how often the temperature came in meanwhile
+int flushStartHx = 0;
+float flushSeconds = 0.0f;         // how long the pump ran
+unsigned long flushEndMs = 0;      // the probe is still coming down, 0 = it is not
+unsigned long lastShotEndMs = 0;   // 0 = none since the restart
 
 bool brewModeOn = BREW_MODE_AT_POWER_ON;
 bool holdActive = false;       // the GiCar is told a shot is running, with the lever down
@@ -4399,6 +4436,7 @@ void updateDisplay()
 void updateIdlePumpControl()
 {
   if (brewActive) return;  // During brew, pressureProfile() owns the dimmer
+  if (flushActive) return; // ...and during a flush serviceFlush()
 
   // heatControl() keeps the pump off, reads the pressure itself, and hands
   // the pump back once the GiCar's relay is open again.
@@ -4781,6 +4819,17 @@ void brewDetect()
 {
   if (brewState())
   {
+    if (flushArmedMs != 0 && !brewActive && !cleaningModeActive)
+    {
+      beginFlush();
+    }
+    if (flushActive)
+    {
+      // Not a shot: no brew page, no timer, no count, no record.
+      serviceFlush();
+      return;
+    }
+
     if (cleaningModeActive && !cleaningRunActive)
     {
       myNex.writeNum("cleanTimer", 1);
@@ -4857,6 +4906,10 @@ void brewDetect()
   }
   else
   {
+    if (flushActive)
+    {
+      endFlush();
+    }
     bool wasBrewing = brewActive;
     brewActive = false;
     brewTimer(false);
@@ -4867,6 +4920,11 @@ void brewDetect()
     // chatter) and reset boilerFullLatch before it could ever hold.
     if (wasBrewing)
     {
+      flushEndMs = 0;  // what the probe shows from here on is the shot's doing
+      if (millis() - activeBrewingStart >= SHOT_RECORD_MIN_MS)
+      {
+        lastShotEndMs = max(1UL, millis());
+      }
       shotRecordLeverDown();
       shotCutOff = false;         // Clear cut-off latch for next brew
       resumeIdleBoilerFill();     // Unlock idle control and hand full pump control back to GiCar
@@ -4904,6 +4962,8 @@ static void heatEvent(const char *format, ...)
 const char *heatStateText()
 {
   if (pumpFault) return "pump fault";
+  if (flushActive) return "flushing";
+  if (flushArmedMs != 0) return "flush ready";
   if (holdActive) return holdIsPulse ? "starting boost" : "holding";
   if (brewModeOn) return "brew";
   return steamModeSinceMs != 0 ? "steam" : "stock";
@@ -4915,6 +4975,23 @@ void buildHeatTileText(char *out, size_t outLen)
   if (pumpFault)
   {
     snprintf(out, outLen, "STOCK HEAT\\rPump fault\\rRestart");
+  }
+  else if (flushActive)
+  {
+    snprintf(out, outLen, "%s\\rHX %d\\r\\r%s", flushPumpOn ? "FLUSHING" : "FLUSHED", brewTemp,
+             flushPumpOn ? "" : "Lever down");
+  }
+  else if (flushArmedMs != 0)
+  {
+    snprintf(out, outLen, "FLUSH\\rPull lever\\r\\rTap: steam");
+  }
+  else if (brewModeOn && flushEndMs != 0 && brewTemp > FLUSH_STOP_HX_C)
+  {
+    snprintf(out, outLen, "COOLING\\rHX %d\\r\\rTap: steam", brewTemp);
+  }
+  else if (flushOffered)
+  {
+    snprintf(out, outLen, "TOO HOT\\rHX %d\\r\\rTap: flush", brewTemp);
   }
   else if (brewModeOn)
   {
@@ -4935,9 +5012,10 @@ void updateHeatTileUi()
   char text[64];
   buildHeatTileText(text, sizeof(text));
   bool steam = !brewModeOn && !pumpFault && steamModeSinceMs != 0;
+  bool flush = flushOffered || flushArmedMs != 0 || flushActive;
 
   sendNextionCommand("home.r3.txt=\"" + nextionEscapedText(text) + "\"");
-  sendNextionCommand("home.r3.pco=" + String(steam ? HEAT_TILE_PCO_STEAM : RECIPE_TILE_PCO));
+  sendNextionCommand("home.r3.pco=" + String(steam || flush ? HEAT_TILE_PCO_STEAM : RECIPE_TILE_PCO));
   sendNextionCommand("home.r3.bco=" + String(RECIPE_TILE_BCO));
   if (isHomePage(currentPageId))
   {
@@ -4970,7 +5048,24 @@ void handleHeatModeTap()
     return;
   }
   pendingHeatModeTap = false;
-  if (!brewActive)
+  if (brewActive || flushActive)
+  {
+    return;
+  }
+
+  // Too hot: brew, flush, steam. Otherwise just brew and steam.
+  if (flushArmedMs != 0)
+  {
+    flushArmedMs = 0;
+    setBrewMode(false);
+  }
+  else if (flushOffered)
+  {
+    flushArmedMs = max(1UL, millis());
+    heatStateDirty = true;
+    heatEvent("flush ready, HX %d", brewTemp);
+  }
+  else
   {
     setBrewMode(!brewModeOn);
   }
@@ -5066,6 +5161,14 @@ static bool gicarLetGo()
   return signalPumpSeen && pumpRequestCurrent() && !gicarPumpOn;
 }
 
+// The GiCar is refilling the boiler: it keeps the heater off although the steam
+// is well below its target. Seen on 2026-12-24 for 35 s after 200 ml of hot
+// water. The pump request in the frame stays at 0 meanwhile.
+static bool gicarRefilling()
+{
+  return !brewSignalOn && !heatingElementOn && steamTemp <= steamTargetTemp - 4;
+}
+
 // What brew mode and steam mode both need before the GiCar may be told
 // anything but the truth.
 static bool holdPossible()
@@ -5108,6 +5211,106 @@ static bool holdUseful()
 {
   return brewModeOn && holdPossible() && brewTemp >= HOLD_MIN_HX_C &&
          millis() - heatActivityMs < HOLD_IDLE_LIMIT_MS;
+}
+
+// Whether the tile offers a flush, and for how long a tap on it counts. Runs
+// with the lever down.
+static void updateFlushOffer()
+{
+  unsigned long now = millis();
+  bool possible = brewModeOn && holdPossible() &&
+                  (lastShotEndMs == 0 || now - lastShotEndMs >= FLUSH_AFTER_SHOT_MS);
+  if (flushEndMs != 0 && now - flushEndMs >= FLUSH_SETTLE_MS)
+  {
+    flushEndMs = 0;
+    heatEvent("flush result: HX %d to %d with %.1f s of water, steam %d", flushStartHx, brewTemp, flushSeconds, steamTemp);
+  }
+  if (!possible || flushEndMs != 0 || brewTemp <= FLUSH_STOP_HX_C)
+  {
+    flushOffered = false;
+  }
+  else if (brewTemp >= FLUSH_OFFER_HX_C)
+  {
+    flushOffered = true;
+  }
+
+  if (flushArmedMs != 0 && (!brewModeOn || !holdPossible() || now - flushArmedMs >= FLUSH_ARMED_MS))
+  {
+    flushArmedMs = 0;
+    heatStateDirty = true;
+    heatEvent("flush cancelled, the next lever pull is a shot");
+  }
+}
+
+// The lever has gone up after a tap on "flush".
+void beginFlush()
+{
+  flushArmedMs = 0;
+  flushOffered = false;
+  flushEndMs = 0;
+  flushActive = true;
+  flushPumpOn = true;
+  flushStartMs = millis();
+  flushStartHx = brewTemp;
+  flushFrameMs = lastValidFrameMs;
+  flushReadings = 0;
+  heatStateDirty = true;
+  setPumpBrightness(255);
+}
+
+static void stopFlush(const char *why)
+{
+  flushPumpOn = false;
+  setPumpBrightness(0);
+  flushSeconds = (millis() - flushStartMs) / 1000.0f;
+  heatEvent("flush: HX %d to %d in %.1f s, %d readings, %s", flushStartHx, brewTemp,
+            flushSeconds, flushReadings, why);
+}
+
+// How long the pump runs for the temperature the flush started at.
+static unsigned long flushDoseMs()
+{
+  long ms = (long)(flushStartHx - FLUSH_AIM_HX_C) * (long)FLUSH_MS_PER_C;
+  if (ms < (long)FLUSH_MIN_MS) return FLUSH_MIN_MS;
+  if (ms > (long)FLUSH_MAX_MS) return FLUSH_MAX_MS;
+  return ms;
+}
+
+// Stops the pump when the HX has had enough water. It stays off until the lever
+// is down.
+void serviceFlush()
+{
+  if (!flushPumpOn)
+  {
+    return;
+  }
+  unsigned long ranMs = millis() - flushStartMs;
+  if (lastValidFrameMs != flushFrameMs)
+  {
+    flushFrameMs = lastValidFrameMs;
+    flushReadings++;
+  }
+
+  if (ranMs >= flushDoseMs())
+  {
+    stopFlush("enough water");
+  }
+  else if (ranMs >= FLUSH_MIN_MS && flushReadings > 0 && brewTemp <= FLUSH_STOP_HX_C)
+  {
+    stopFlush("cooled down");
+  }
+}
+
+void endFlush()
+{
+  if (flushPumpOn)
+  {
+    stopFlush("lever down");
+  }
+  flushActive = false;
+  flushEndMs = max(1UL, millis());
+  heatStateDirty = true;
+  resumeIdleBoilerFill();  // refused during a hold, which then opens it itself
 }
 
 // Runs once per loop with the lever's position and returns what the GiCar is
@@ -5173,6 +5376,7 @@ bool heatControl(bool leverUp)
     return true;
   }
   shotRenewing = false;
+  updateFlushOffer();
 
   if (POWER_ON && steamTargetTemp >= WARMUP_TARGET_MIN_C)
   {
@@ -5233,9 +5437,8 @@ bool heatControl(bool leverUp)
       resumeIdleBoilerFill();
     }
   }
-  // While the GiCar asks for the pump here it is refilling the boiler, and that
-  // comes first.
-  else if (!gicarPumpOn && (holdReleasedMs == 0 || now - holdReleasedMs >=
+  // A refill of the boiler comes first.
+  else if (!gicarPumpOn && !gicarRefilling() && (holdReleasedMs == 0 || now - holdReleasedMs >=
                             (steamTemp > HOLD_CAP_STEAM_C ? HOLD_HOT_RELEASE_MS : HOLD_MIN_RELEASE_MS)))
   {
     if (holdUseful() && steamTemp >= HOLD_CAP_STEAM_C &&

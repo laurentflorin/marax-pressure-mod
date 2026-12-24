@@ -8,7 +8,7 @@ subprocess.check_call([sys.executable, "test/shot_record/extract.py", os.path.jo
 src = io.open("src/marax_esp32s3/marax_esp32s3.ino", encoding="utf-8").read()
 
 def grab(name):
-    m = re.search(r"^(?:static )?(?:const )?\w+ \*?" + name + r"\([^)]*\)\s*\{", src, re.M)
+    m = re.search(r"^(?:static )?(?:const )?(?:unsigned )?\w+ \*?" + name + r"\([^)]*\)\s*\{", src, re.M)
     if not m:
         sys.exit("not found: " + name)
     return src[m.start():src.index("\n}", m.end()) + 2] + "\n\n"
@@ -33,7 +33,8 @@ out += span("#define BREW_MODE_AT_POWER_ON", "bool heatStateDirty")
 
 functions = """setPumpBrightness resumeIdleBoilerFill updateIdlePumpControl heatEvent heatStateText
     buildHeatTileText setBrewMode beginHold endHold pumpRunsInHold setBrewSignal pumpRequestCurrent gicarLetGo holdPossible boilerNeedsHeat
-    holdEndReason holdUseful heatControl brewState readDebouncedBrewSwitchOn frameNumber
+    holdEndReason holdUseful gicarRefilling updateFlushOffer beginFlush stopFlush flushDoseMs serviceFlush
+    endFlush handleHeatModeTap heatControl brewState readDebouncedBrewSwitchOn frameNumber
     parseMaraxFrame""".split()
 bodies = [grab(n) for n in functions]
 for body in bodies:
