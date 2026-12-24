@@ -180,7 +180,7 @@ views:
           A recipe is one coffee, dialled in: grind setting, dose, yield,
           temperature switch position and its own pressure curve. **Use**
           sets the machine up for it — the yield becomes the brew-by-weight
-          target. Up to three recipes can sit on the machine's home screen;
+          target. Up to two recipes can sit on the machine's home screen;
           tapping one there does the same and opens the brew page, which
           then shows what to grind, dose and set the switch to.
 
@@ -238,7 +238,7 @@ views:
           | `marax/status` | `online` / `offline`, the controller's last will |
           | `marax/recipe/list` | Recipes on the SD card |
           | `marax/recipe/active` | Selected recipe, or `(none)` |
-          | `marax/recipe/home` | The three home tiles |
+          | `marax/recipe/home` | The two recipe tiles |
           | `marax/recipe/mode` | Brew by recipe, `ON` / `OFF` |
           | `marax/recipe/body/<name>` | Every recipe file, as on the card |
           | `marax/recipe/result` | Answer to the last recipe command |

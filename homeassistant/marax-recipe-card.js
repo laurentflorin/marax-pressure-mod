@@ -4,7 +4,7 @@
  *
  * Keeps the recipes on the controller's SD card: one per coffee, each with the
  * grinder setting, dose, yield, temperature switch position and its own
- * pressure curve. Up to three of them can be put on the machine's home screen,
+ * pressure curve. Up to two of them can be put on the machine's home screen,
  * where a tap sets the machine up for that recipe and opens the brew page.
  * Details of the beans can be noted in the same file; the machine ignores them.
  *
@@ -16,7 +16,7 @@
  *   marax/recipe/list            subscribed — comma-separated recipe file names
  *   marax/recipe/body/<name>     subscribed — each recipe's CSV
  *   marax/recipe/active          subscribed — the recipe in charge, or "(none)"
- *   marax/recipe/home            subscribed — the three home tiles, comma separated
+ *   marax/recipe/home            subscribed — the two home tiles, comma separated
  *   marax/recipe/mode            subscribed — brew by recipe, ON or OFF
  *   marax/recipe/result          subscribed — the answer to the last command
  *   marax/recipe/select          published  — set the machine up for a recipe
@@ -36,7 +36,7 @@ const MAX_SECONDS = 600;
 const MAX_POINTS = 16;          // must match MAX_PROFILE_POINTS in the firmware
 const TIME_SNAP = 0.5;
 const PRESSURE_SNAP = 0.1;
-const HOME_SLOTS = 3;           // must match RECIPE_HOME_SLOTS
+const HOME_SLOTS = 2;           // must match RECIPE_HOME_SLOTS
 const NAME_MAX_BYTES = 31;      // RECIPE_NAME_MAX_LEN - 1
 const GRIND_MAX_BYTES = 15;     // RECIPE_GRIND_MAX_LEN - 1
 const STEM_MAX_LENGTH = 26;     // what sanitizeRecipeStem() leaves room for
@@ -568,7 +568,7 @@ class MaraxRecipeCard extends HTMLElement {
     this._recipeList = null;          // file names on the card; null until the machine says
     this._active = "";                // the selected recipe, "" for none
     this._mode = null;                // brew by recipe: true, false, or null until known
-    this._home = ["", "", ""];
+    this._home = Array(HOME_SLOTS).fill("");
     this._edit = null;                // { stem, isNew, recipe, savedCsv, slot, savedSlot }
     this._status = "";
     this._busy = false;
@@ -631,7 +631,7 @@ class MaraxRecipeCard extends HTMLElement {
       this._active = payload.trim() === NONE_OPTION ? "" : payload.trim();
     } else if (leaf === "recipe/home") {
       const slots = payload.split(",").map((s) => s.trim());
-      this._home = [0, 1, 2].map((i) => slots[i] || "");
+      this._home = Array.from({ length: HOME_SLOTS }, (_, i) => slots[i] || "");
       if (this._edit && !this._edit.isNew && !this._slotDirty()) {
         this._edit.slot = this._edit.savedSlot = this._slotOf(this._edit.stem);
       }
@@ -1305,7 +1305,7 @@ class MaraxRecipeCard extends HTMLElement {
     this._editor.appendChild(tempRow);
 
     const slotRow = element("div", "row");
-    const slots = this._segmented([0, 1, 2, 3], ["Off", "1", "2", "3"], (value) => {
+    const slots = this._segmented([0, 1, 2], ["Off", "1", "2"], (value) => {
       this._edit.slot = value;
       this._edited();
     });
