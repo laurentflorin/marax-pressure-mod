@@ -873,14 +873,16 @@ const int HOLD_PRESSURE_SLOTS = 4;
 const unsigned long HOLD_PRESSURE_SLOT_MS = 500;
 const unsigned long HOLD_PRESSURE_SETTLE_MS = 2000;
 // A dimmer that is broken already when the hold begins has the pressure up before
-// that. So for this long it is also compared with the pressure at the beginning,
-// but not right after the lever came down: that alone made it jump to 3.6 bar.
-const unsigned long HOLD_PRESSURE_START_MS = 5000;
-// While the machine warms up, water that expands does the same: on 2026-12-25
-// the pressure went from 3.2 to 7.3 bar within 5 s without the pump. Letting go
-// stops a pump at once, so there it takes this many holds in a row before it
-// counts as a fault.
-const int WARMUP_PRESSURE_JUMPS_MAX = 3;
+// that. Then it stays up, so it must not be above this all the time from the end
+// of the settling to here. Comparing it with the pressure before the hold does not
+// work: that reads 0 at rest and jumps with every hold, on 2026-12-25 by more than
+// 3 bar three times in a row, and once to 8.6 bar, down to 4.8 within a second.
+const unsigned long HOLD_PRESSURE_START_MS = 4000;
+const float HOLD_PUMP_BAR = 8.0f;
+// Water that expands can be as fast as a pump: on 2026-12-25 the pressure went from
+// 3.2 to 7.3 bar within 5 s without one. Letting go stops a pump at once, so it
+// takes this many holds in a row before it counts as a fault.
+const int HOLD_PRESSURE_ALARMS_MAX = 3;
 
 // Flush. At rest the HX probe shows 92-93 °C. When it is far above that in brew
 // mode, the tile offers a flush: after a tap the next lever pull only runs until
@@ -932,7 +934,7 @@ unsigned long signalLastedMs = 0;   // and how long the signal had been on when 
 bool signalPumpSeen = false;        // the GiCar has asked for the pump since the signal went on
 bool shotRenewing = false;          // a shot has begun and waits for its fresh signal
 bool pumpFault = false;        // no more holds until the next restart
-int warmupPressureJumps = 0;   // holds in a row that ended with one
+int holdPressureAlarms = 0;    // holds in a row that ended with one
 bool warmupHoldsOff = false;   // the GiCar did not take one, until the next restart
 bool heatLeverWasUp = false;
 unsigned long holdStartMs = 0;
@@ -945,7 +947,8 @@ float holdPressure[HOLD_PRESSURE_SLOTS];
 int holdPressureSlot = 0;
 unsigned long holdPressureSlotMs = 0;
 float holdMaxBar = 0.0f;
-float holdStartBar = -1.0f;    // -1 = began as the lever came down
+float holdStartLowBar = 0.0f;  // the lowest between settling and HOLD_PRESSURE_START_MS
+bool holdStartChecked = false;
 // A shot that starts during a hold shows whether the GiCar limits how long a
 // "shot" may take: it would drop its pump request in the middle.
 unsigned long shotAfterHoldMs = 0;    // how long the hold before this shot was
@@ -5101,16 +5104,17 @@ void handleHeatModeTap()
   }
 }
 
-static void beginHold(bool pulse, const char *why, bool leverCameDown)
+static void beginHold(bool pulse, const char *why)
 {
   unsigned long now = millis();
-  holdStartBar = leverCameDown ? -1.0f : getPressure();
   dimmerBlocked = true;
   setPumpBrightness(0);
   holdActive = true;
   holdIsPulse = pulse;
   holdStartMs = now;
   holdMaxBar = 0.0f;
+  holdStartLowBar = 99.0f;
+  holdStartChecked = false;
   holdPressureSlot = 0;
   holdPressureSlotMs = now;
   for (int i = 0; i < HOLD_PRESSURE_SLOTS; i++)
@@ -5130,22 +5134,27 @@ static void endHold(const char *why)
             (now - holdStartMs) / 1000, steamTemp, brewTemp, holdMaxBar, gicarPumpOn ? "on" : "off");
 }
 
-// Whether the line pressure jumped as only a running pump makes it.
-static bool pumpRunsInHold(float bar)
+// What about the line pressure looks like a running pump, or NULL.
+static const char *pumpRunsInHold(float bar)
 {
   unsigned long now = millis();
   if (bar > holdMaxBar)
   {
     holdMaxBar = bar;
   }
-  if (holdStartBar >= 0.0f && now - holdStartMs < HOLD_PRESSURE_START_MS && bar - holdStartBar > HOLD_PRESSURE_JUMP_BAR)
-  {
-    return true;
-  }
-  // Right after a shot the pressure still settles.
+  // Right after a shot, and whenever the signal goes on, the pressure settles.
   if (now - holdStartMs < HOLD_PRESSURE_SETTLE_MS)
   {
-    return false;
+    return NULL;
+  }
+  if (!holdStartChecked)
+  {
+    if (bar < holdStartLowBar) holdStartLowBar = bar;
+    if (now - holdStartMs >= HOLD_PRESSURE_START_MS)
+    {
+      holdStartChecked = true;
+      if (holdStartLowBar > HOLD_PUMP_BAR) return "pressure stays high";
+    }
   }
 
   float lowest = 99.0f;
@@ -5159,7 +5168,7 @@ static bool pumpRunsInHold(float bar)
     holdPressure[holdPressureSlot] = bar;
     holdPressureSlot = (holdPressureSlot + 1) % HOLD_PRESSURE_SLOTS;
   }
-  return bar - lowest > HOLD_PRESSURE_JUMP_BAR;
+  return bar - lowest > HOLD_PRESSURE_JUMP_BAR ? "pressure jumped" : NULL;
 }
 
 // Every change of the brew signal goes through here, except for an OTA update.
@@ -5395,6 +5404,7 @@ bool heatControl(bool leverUp)
       shotRenewing = onMs > SHOT_RENEW_MS && (brewSignalOn || now - signalChangedMs < SIGNAL_GAP_MS);
       shotRenewed = shotRenewing;
       shotAfterHoldMs = holdActive ? now - holdStartMs : 0;
+      if (holdActive && holdStartChecked) holdPressureAlarms = 0;
       heatLeverUpMs = now;
       shotPumpRequested = false;
       shotPumpDroppedMs = 0;
@@ -5455,7 +5465,7 @@ bool heatControl(bool leverUp)
     bool signalGood = brewSignalOn && now - signalChangedMs < SIGNAL_MAX_MS && !gicarLetGo();
     if (signalGood && holdUseful() && boilerNeedsHeat() == NULL)
     {
-      beginHold(false, "lever down", true);
+      beginHold(false, "lever down");
     }
     else if (!signalGood)
     {
@@ -5470,20 +5480,24 @@ bool heatControl(bool leverUp)
 
   if (holdActive)
   {
-    if (pumpRunsInHold(getPressure()))
+    if (const char *sign = pumpRunsInHold(getPressure()))
     {
       // Letting go opens the GiCar's relay, which stops the pump whatever is
       // wrong with the dimmer.
-      if ((gicarWarmingUp() || brewTemp < HOLD_CAP_HX_C) && ++warmupPressureJumps < WARMUP_PRESSURE_JUMPS_MAX)
+      char why[48];
+      if (++holdPressureAlarms < HOLD_PRESSURE_ALARMS_MAX)
       {
-        endHold("pressure jumped in the warm-up");
-        return false;
+        snprintf(why, sizeof(why), "%s, %d of %d", sign, holdPressureAlarms, HOLD_PRESSURE_ALARMS_MAX);
       }
-      pumpFault = true;
-      brewModeOn = false;
-      steamModeSinceMs = 0;
-      homeSlotsUiDirty = true;
-      endHold("PUMP FAULT, pressure rose during a hold");
+      else
+      {
+        pumpFault = true;
+        brewModeOn = false;
+        steamModeSinceMs = 0;
+        homeSlotsUiDirty = true;
+        snprintf(why, sizeof(why), "PUMP FAULT, %s", sign);
+      }
+      endHold(why);
     }
     else if (warmupHoldRefused())
     {
@@ -5492,7 +5506,7 @@ bool heatControl(bool leverUp)
     }
     else if (const char *reason = holdEndReason())
     {
-      warmupPressureJumps = 0;
+      if (holdStartChecked) holdPressureAlarms = 0;
       endHold(reason);
     }
   }
@@ -5510,7 +5524,7 @@ bool heatControl(bool leverUp)
   {
     if (holdUseful() && steamTemp >= steamCap() && steamTargetTemp >= BOOST_TARGET_MIN_C)
     {
-      beginHold(false, gicarWarmingUp() ? "warm-up" : "boost", false);
+      beginHold(false, gicarWarmingUp() ? "warm-up" : "boost");
     }
     else if (steamModeSinceMs != 0 && holdPossible() && steamTargetTemp < BOOST_TARGET_MIN_C &&
              steamTemp < STEAM_READY_C && boostPulses < BOOST_PULSES_MAX &&
@@ -5518,7 +5532,7 @@ bool heatControl(bool leverUp)
     {
       boostPulses++;
       lastBoostPulseMs = now;
-      beginHold(true, "steam mode", false);
+      beginHold(true, "steam mode");
     }
   }
 

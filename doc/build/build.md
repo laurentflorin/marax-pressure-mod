@@ -105,14 +105,24 @@ its warm-up from cold is not known yet. If its frames do not show one after 8 s,
 the firmware leaves it alone until it is warm.
 
 A hold ends, which leaves a stock machine, when there was no temperature reading
-for 10 s, on the cleaning page, and when the pressure jumps by more than 3 bar in
-2 s, or within 5 s of the beginning of the hold. A jump means that the pump runs
-although the dimmer is shut: brew mode then stays off until a restart. Water
-expanding in the HX raises the pressure too, mostly more slowly, but in a warm-up
-it can be as fast. There it takes three such holds in a row. The limit has not
-been tried on the machine. 30 minutes after the last lever pull the holds stop,
-the GiCar does one last boost and goes to standby half an hour later. A watchdog
-restarts the ESP32 if it hangs for 30 s.
+for 10 s, on the cleaning page, and when the line pressure looks like a pump that
+runs although the dimmer is shut:
+
+- it jumps by more than 3 bar in 2 s, or
+- it stays above 8 bar all the time from second 2 to second 4 of a hold.
+
+The third such hold in a row is a **pump fault**: brew mode then stays off until a
+restart. One or two are not, because water expanding in the HX can be as fast as
+a pump. The event counts them, e.g. `released: pressure jumped, 1 of 3`. A dimmer
+that lets everything through is found after 9-12 s of pump in all, in a
+simulation. The first two seconds of a hold do not count: the line reads 0 bar at
+rest and jumps with every hold, once to 8.6 bar. Comparing it with the pressure
+before the hold gave a false alarm in the cold start of 2026-12-25. The limits
+have not been tried with a broken dimmer on the machine.
+
+30 minutes after the last lever pull the holds stop, the GiCar does one last boost
+and goes to standby half an hour later. A watchdog restarts the ESP32 if it hangs
+for 30 s.
 
 Shots, their count and their records follow the lever, not the relay.
 

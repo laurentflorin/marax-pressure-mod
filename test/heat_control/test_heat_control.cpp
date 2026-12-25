@@ -58,7 +58,14 @@ static long pumplessShot = 0;        // passes of a shot without the GiCar's rel
 static int boosts = 0, fallingEdges = 0, risingEdges = 0, refills = 0;
 static std::vector<std::string> events;
 
-static float expandingBar() { return expanding; }
+// On the real machine the line reads 0 at rest and something else as soon as a
+// hold begins, back to 0 after it. On 2026-12-25 it once peaked at 8.6 bar.
+static float lineInHold = 0, linePeak = 0;
+static float expandingBar()
+{
+  if (!holdActive || testNowMs - holdStartMs < 60) return expanding;
+  return expanding + (testNowMs - holdStartMs < 800 ? std::max(linePeak, lineInHold) : lineInHold);
+}
 
 static void gicar()
 {
@@ -192,8 +199,8 @@ static void shot(double seconds, float gps = 1.3f)
 // A warm machine at rest, nothing left over from the test before.
 static void machine(double s = 115, double h = 93)
 {
-  leverUp = false; framesArrive = true; dimmerShorted = false; drainBoiler = false; warmingUp = false; expanding = 0;
-  cleaningModeActive = false; pumpFault = false; brewModeOn = false; steamModeSinceMs = 0;
+  leverUp = false; framesArrive = true; dimmerShorted = false; drainBoiler = false; warmingUp = false; expanding = 0; lineInHold = linePeak = 0;
+  cleaningModeActive = false; pumpFault = false; holdPressureAlarms = 0; brewModeOn = false; steamModeSinceMs = 0;
   flushCools = true; flushedMs = 0; probeSeconds = 45; flushEndMs = 0;
   run(400);  // whatever still runs, runs out
   steam = s; hx = h; boostUntil = 0; refillUntil = 0;
@@ -385,20 +392,35 @@ int main()
 
   machine(120, 99); setBrewMode(true); shot(30); run(5);
   dimmerShorted = true; long before = pumpAgainstClosedGroup;
-  run(6);
-  check(pumpFault && !signalToGicar && !brewModeOn, "a pump that runs during a hold ends it");
+  auto pumped = [&]() { return (pumpAgainstClosedGroup - before) * 0.02; };
+  run(1);
+  check(!holdActive && !signalToGicar && !pumpFault && said("released: pressure jumped, 1 of 3") && pumped() < 1,
+        "a pump that starts during a hold ends it, after " + std::to_string(pumped()) + " s");
+  run(60);
+  check(pumpFault && !signalToGicar && !brewModeOn && said("stays high, 2 of 3") && pumped() < 13,
+        "...and brew mode with the third hold, after " + std::to_string(pumped()) + " s of pump in all");
   check(said("PUMP FAULT") && !strcmp(heatStateText(), "pump fault"), "...and says so");
   dimmerShorted = false; pumpAgainstClosedGroup = before;
   machine(120, 99); setBrewMode(true); shot(30); run(5);
   for (int i = 0; i < 200 * 50 && holdActive; i++) pass();
-  before = pumpAgainstClosedGroup; dimmerShorted = true; run(40);
-  check(pumpFault && !signalToGicar && (pumpAgainstClosedGroup - before) * 0.02 < 1,
-        "one that runs from the first moment of a hold too, after " + std::to_string((pumpAgainstClosedGroup - before) * 0.02) + " s");
+  before = pumpAgainstClosedGroup; dimmerShorted = true; run(60);
+  check(pumpFault && !signalToGicar && pumped() < 13,
+        "one that runs from the first moment of a hold too, after " + std::to_string(pumped()) + " s");
   dimmerShorted = false; pumpAgainstClosedGroup = before;
   setBrewMode(true);
   check(!brewModeOn, "no brew mode until a restart");
   setBrewMode(false); events.clear(); run(12 * 60);
   check(events.size() < 3 && !brewModeOn, "...not by itself either");
+
+  machine(127, 99); boostUntil = testNowMs + 240000; lineInHold = 4.8f; linePeak = 8.6f; setBrewMode(true); run(5);
+  check(holdActive, "a line pressure that jumps as the hold begins is no pump: as on 2026-12-25 at 14:19");
+  run(10 * 60);
+  check(!pumpFault && brewModeOn && !said("of 3"), "...however often");
+  for (int i = 0; i < 200 * 50 && !(holdActive && testNowMs - holdStartMs > 6000); i++) pass();
+  expanding = 4; run(1); expanding = 0;
+  check(!holdActive && !pumpFault && brewModeOn && said("pressure jumped, 1 of 3"), "a single jump during a hold is no fault on a warm machine either");
+  run(5 * 60);
+  check(holdPressureAlarms == 0 && !pumpFault, "...and forgotten after a hold without one");
 
   printf("\nwarming up\n");
   int caps[] = {0, 125, 75, 125, 76, 124, 81, 120, 87, 115, 88, 115, 93, 115, 104, 115};
@@ -470,23 +492,24 @@ int main()
     run(5); expanding = 4.1f; run(3); expanding = 0;
   };
   events.clear(); jump();
-  check(!holdActive && !pumpFault && brewModeOn && said("pressure jumped in the warm-up"), "water expanding in the warm-up ends a hold, but is no pump fault");
+  check(!holdActive && !pumpFault && brewModeOn && said("pressure jumped, 1 of 3"), "water expanding in the warm-up ends a hold, but is no pump fault");
   jump(); check(!pumpFault, "...nor is it the second time");
   for (int i = 0; i < 20 * 60 * 50 && !holdActive; i++) pass();
   run(130); jump();
   check(!pumpFault, "...and a hold without a jump starts the count afresh");
   jump(); jump();
   check(pumpFault && !signalToGicar && said("PUMP FAULT"), "three in a row are one");
-  warmupPressureJumps = 0;
+
+  machine(126, 67); hx = 67; steam = 126; warmingUp = true; lineInHold = 3.4f; setBrewMode(true); run(60);
+  check(holdActive && !pumpFault && said("hold: warm-up") && !said("of 3"), "no false alarm in the cold start of 2026-12-25");
 
   machine(30, 25);
   warmingUp = true; setBrewMode(true); run(8 * 60);
   before = pumpAgainstClosedGroup; dimmerShorted = true;
   for (int i = 0; i < 20 * 60 * 50 && !pumpFault; i++) pass();
-  double pumped = (pumpAgainstClosedGroup - before) * 0.02;
-  check(pumpFault && !signalToGicar && !brewModeOn && pumped < 3,
-        "a dimmer that is really broken is found in the warm-up too, after " + std::to_string(pumped) + " s of pump in all");
-  dimmerShorted = false; pumpAgainstClosedGroup = before; warmupPressureJumps = 0;
+  check(pumpFault && !signalToGicar && !brewModeOn && pumped() < 13,
+        "a dimmer that is really broken is found in the warm-up too, after " + std::to_string(pumped()) + " s of pump in all");
+  dimmerShorted = false; pumpAgainstClosedGroup = before;
 
   printf("\nsteam mode\n");
   machine(119, 96); setBrewMode(true); shot(30); run(60);
