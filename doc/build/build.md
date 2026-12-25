@@ -108,22 +108,25 @@ Shots, their count and their records follow the lever, not the relay.
 ### Flush
 
 At rest the HX probe shows 92-93 °C. From 98 °C on, in brew mode, the tile says
-**TOO HOT** and offers a flush:
+**TOO HOT** and offers a flush, but only once the steam boiler is down to 120 °C,
+about eight minutes after a warm-up. With a hotter boiler a flush does not last:
+at 127 °C the HX was at 104 °C two minutes after one, up from 98 °C.
 
 1. Tap the tile. It says **FLUSH, Pull lever**. A second tap goes on to steam.
 2. Take the portafilter out, put a cup under the group and pull the lever within
    a minute. The pump runs at full power, and the tile shows the HX temperature.
-3. The pump stops by itself: after one second for every degree above 93 °C, 25 s
+3. The pump stops by itself: after two seconds for every degree above 93 °C, 25 s
    at most, or earlier if the probe is already down to 96 °C. The tile says
    **FLUSHED, Lever down**.
 4. For up to two minutes the tile says **COOLING** while the probe catches up.
    If the HX is still at 98 °C or more after that, there is another offer.
 
 The time does the work because the probe is slow: after ten seconds of water it
-still showed the old 106 °C, and then took a minute or two to come down. One
-second per degree comes from only two lever pulls (10 s took about 10 °C off, 4 s
-about 4 °C). *Heat control event* has the numbers to tune it with, e.g. `flush
-result: HX 104 to 94 with 11.0 s of water, steam 115`: if the HX ends up well
+still showed the old 106 °C, and then took a minute or two to come down. Two
+seconds per degree is an estimate from four lever pulls. One second was too
+short: 8 s at 101 °C only got it to 97 °C, and it was back at 99 °C 40 s later.
+*Heat control event* has the numbers to tune it with, e.g. `flush
+result: HX 104 to 94 with 22.0 s of water, steam 115`: if the HX ends up well
 below 92 °C, lower `FLUSH_MS_PER_C`; if it stays above 96 °C, raise it.
 
 A flush is not a shot: it is not counted or recorded, and is not in the brew log.
@@ -134,8 +137,9 @@ for steam.
 
 ### Test at the machine
 
-Holds of two minutes have only run in a simulation so far, so brew mode is off
-at power-on (`BREW_MODE_AT_POWER_ON`). Stay at the machine for this, with
+Steps 1, 2, 4 and 6 have passed (24 and 25 December 2026). Steps 3 and 5 are
+open, so brew mode is still off at power-on (`BREW_MODE_AT_POWER_ON`). Stay at
+the machine for this, with
 the Mara X device open in Home Assistant. **If the pump hums while the lever is
 down, tap the tile back to steam, or switch the machine off.**
 

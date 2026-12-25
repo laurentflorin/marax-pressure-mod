@@ -870,13 +870,19 @@ const unsigned long HOLD_PRESSURE_SETTLE_MS = 2000;
 // unrecorded because of a guess.
 const int FLUSH_OFFER_HX_C = 98;
 const int FLUSH_AIM_HX_C = 93;
+// With the steam boiler hotter than this a flush does not last: on 2026-12-25,
+// at 127 °C, the HX went from 98 to 104 °C after one. Once made, the offer stays
+// while a release heats the boiler for a moment (about 3 °C). It must not vanish
+// under the finger, a tap would then start a boost.
+const int FLUSH_OFFER_STEAM_C = 120;
+const int FLUSH_KEEP_STEAM_C = 125;
 // The probe is far too slow to end a flush: on 2026-12-24 it still showed the
 // old 106 °C after ten seconds of water and then took a minute or two to come
-// down. So the pump runs for a time that follows from how hot the HX was. The
-// 10 s took about 10 °C off, 4 s about 4 °C. Rather too short than too long: if
-// it was not enough, the tile offers another one. The "flush result" event shows
-// what to change.
-const unsigned long FLUSH_MS_PER_C = 1000;
+// down. So the pump runs for a time that follows from how hot the HX was. One
+// second per degree was too short: 8 s at 101 °C only got it to 97 °C, and it was
+// back at 99 °C 40 s later. If it is not enough, the tile offers another one. The
+// "flush result" event shows what to change.
+const unsigned long FLUSH_MS_PER_C = 2000;
 const unsigned long FLUSH_MIN_MS = 2000;
 const unsigned long FLUSH_MAX_MS = 25000;
 const int FLUSH_STOP_HX_C = 96;             // the probe is down already: stop. Also: no offer any more
@@ -5227,11 +5233,11 @@ static void updateFlushOffer()
     flushEndMs = 0;
     heatEvent("flush result: HX %d to %d with %.1f s of water, steam %d", flushStartHx, brewTemp, flushSeconds, steamTemp);
   }
-  if (!possible || flushEndMs != 0 || brewTemp <= FLUSH_STOP_HX_C)
+  if (!possible || flushEndMs != 0 || brewTemp <= FLUSH_STOP_HX_C || steamTemp > FLUSH_KEEP_STEAM_C)
   {
     flushOffered = false;
   }
-  else if (brewTemp >= FLUSH_OFFER_HX_C)
+  else if (brewTemp >= FLUSH_OFFER_HX_C && steamTemp <= FLUSH_OFFER_STEAM_C)
   {
     flushOffered = true;
   }

@@ -90,10 +90,10 @@ static void gicar()
 
   steam += 0.02 * (heatingElementOn ? 8.0 / 60 : -1.0 / 60);
   hx += 0.02 * ((22 + 0.75 * (steam - 22)) - hx) / 300;
-  // A flush: the water takes a degree a second off, and the slow probe shows
-  // it over the next minutes, as on 2026-12-24.
+  // A flush: the water takes a degree off in two seconds, and the slow probe
+  // shows it over the next minutes, as on 2026-12-24 and 25.
   bool flushing = brewSwitchStableOn && !brewActive && signalToGicar && pumpBrightness > 0 && flushCools;
-  water += 0.02 * (flushing ? -1.0 : 0);
+  water += 0.02 * (flushing ? -0.5 : 0);
   if (flushing || flushedMs) { hx += 0.02 * (water - hx) / probeSeconds; flushedMs = flushing ? 180000 : max(0, flushedMs - 20); }
   else water = hx;
 
@@ -436,7 +436,16 @@ int main()
   machine(120, 104);
   run(1);
   check(!flushOffered, "no offer in stock heating");
-  setBrewMode(true); run(5);
+  steam = 124; run(1); setBrewMode(true); run(5);
+  buildHeatTileText(tile, sizeof tile);
+  check(!flushOffered && !strncmp(tile, "BREW", 4), "no offer while the steam boiler is too hot for it to last");
+  steam = 120; run(1);
+  check(flushOffered, "offered once the steam is down to 120 C");
+  steam = 123.5; run(1);
+  check(flushOffered, "...and it stays when a release heats the boiler for a moment");
+  steam = 126.5; run(1);
+  check(!flushOffered, "...but not through a boost");
+  steam = 119; run(1);
   buildHeatTileText(tile, sizeof tile);
   check(flushOffered && !strncmp(tile, "TOO HOT\\rHX 10", 14) && strstr(tile, "Tap: flush"), std::string("too hot in brew mode, the tile says so: ") + tile);
   uint32_t flushRecords = lastShotId; int flushShots = shotCount;
@@ -451,7 +460,7 @@ int main()
   check(!strncmp(tile, "FLUSHING", 8) && !strcmp(heatStateText(), "flushing"), std::string("...the tile: ") + tile);
   double ran = 1.5;
   while (flushPumpOn && ran < 60) { pass(); ran += 0.02; }
-  check(ran > 9 && ran < 12 && brewTemp > 98, "the pump stops after " + std::to_string(ran) + " s, the probe still shows " + std::to_string(brewTemp) + " C");
+  check(ran > 18 && ran < 23 && brewTemp > 96, "the pump stops after " + std::to_string(ran) + " s, the probe still shows " + std::to_string(brewTemp) + " C");
   bool pumpBack = false;
   for (int i = 0; i < 20 * 50; i++) { pass(); pumpBack = pumpBack || pumpBrightness > 0; }
   buildHeatTileText(tile, sizeof tile);
@@ -495,26 +504,37 @@ int main()
   check(lastShotId == flushRecords + 4, "...after that the lever pull is a shot");
 
   machine(120, 104); lastShotEndMs = 0; setBrewMode(true); run(5); flushCools = false;
-  tap(); leverUp = true; run(13);
+  tap(); leverUp = true; run(24);
   check(!flushPumpOn && pumpBrightness == 0 && said("enough water"), "a flush that does not cool ends all the same");
   leverUp = false; run(130);
   check(flushOffered, "...and is offered again after two minutes");
 
-  machine(128, 140); lastShotEndMs = 0; setBrewMode(true); run(5); hx = 140; run(1);
+  machine(119, 140); lastShotEndMs = 0; setBrewMode(true); run(5); hx = 140; run(1);
   tap(); leverUp = true; run(24);
   check(flushPumpOn, "however hot it is,"); run(2);
   check(!flushPumpOn, "...no flush is longer than 25 seconds");
   leverUp = false; run(3);
 
-  machine(120, 104); lastShotEndMs = 0; setBrewMode(true); run(5); probeSeconds = 3;
-  tap(); leverUp = true; run(10.5);
+  machine(120, 104); lastShotEndMs = 0; setBrewMode(true); run(5); probeSeconds = 1;
+  tap(); leverUp = true; run(18);
   check(!flushPumpOn && said("cooled down"), "a probe that is down earlier ends it too");
   leverUp = false; run(3);
 
   machine(120, 104); lastShotEndMs = 0; setBrewMode(true); run(5);
-  tap(); framesArrive = false; leverUp = true; run(13);
+  tap(); framesArrive = false; leverUp = true; run(24);
   check(!flushPumpOn && said("0 readings, enough water"), "it ends without temperature readings as well");
   leverUp = false; run(3);
+
+  for (int start : {98, 101})
+  {
+    machine(118, start + 0.9); lastShotEndMs = 0; setBrewMode(true); run(1); hx = water = start + 0.5; run(1);
+    tap(); leverUp = true;
+    double seconds = 0;
+    while (seconds < 60 && (!flushActive || flushPumpOn)) { pass(); seconds += 0.02; }
+    check(flushStartHx == start && fabs(flushSeconds - 2 * (start - 93)) < 0.1,
+          "two seconds for every degree above 93 C: " + std::to_string(flushSeconds) + " s from " + std::to_string(start) + " C");
+    leverUp = false; run(3);
+  }
 
   machine(120, 104); lastShotEndMs = 0; setBrewMode(true); run(5);
   tap(); leverUp = true; run(3); leverUp = false; run(3);
@@ -522,7 +542,7 @@ int main()
   check(dimmerBlocked == holdActive && (holdActive || pumpBrightness == 255), "...and the pump is handed back or held");
 
   machine(126, 104); setBrewMode(true); shot(30); run(200);  // the shot starts the boost
-  waitForHold(110); hx = water = 104; run(1);
+  waitForHold(110); hx = water = 104; steam = std::min(steam, 120.0); run(1);
   timeouts = 0; tap(); leverUp = true; run(1);
   check(flushActive && pumpBrightness == 255 && signalToGicar, "a flush late in a hold gets its fresh signal and the pump");
   run(40); leverUp = false; run(3);
