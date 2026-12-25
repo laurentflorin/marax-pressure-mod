@@ -94,14 +94,25 @@ the relay still closed. So:
   always.
 - When the GiCar drops its pump request during a hold, the hold ends at once.
 
+While the HX is still cold, after switching on or waking the machine from
+standby, the boiler may get hotter, so that the HX warms up faster: up to 125 °C
+while the HX is below 75 °C, falling to the usual 115 °C at HX 88 °C. A stock
+machine goes to 138 °C from cold and to 128 °C from standby, and then needs a
+quarter of an hour or more to cool down again. In a model fitted to 42 warm-ups the
+HX reaches 90 °C after 19 instead of 15 minutes from cold, but stays at 90-94 °C
+from then on, instead of from minute 30. Whether the GiCar takes a hold during
+its warm-up from cold is not known yet. If its frames do not show one after 8 s,
+the firmware leaves it alone until it is warm.
+
 A hold ends, which leaves a stock machine, when there was no temperature reading
-for 10 s, on the cleaning page, and when the pressure
-jumps by more than 3 bar in 2 s. The last one means that the pump runs although
-the dimmer is shut: brew mode then stays off until a restart. It is a rough
-check. Water expanding in the HX raises the pressure too, only more slowly, and
-the limit has not been tried on the machine. 30 minutes after the last lever
-pull the holds stop, the GiCar does one last boost and goes to standby half an
-hour later. A watchdog restarts the ESP32 if it hangs for 30 s.
+for 10 s, on the cleaning page, and when the pressure jumps by more than 3 bar in
+2 s, or within 5 s of the beginning of the hold. A jump means that the pump runs
+although the dimmer is shut: brew mode then stays off until a restart. Water
+expanding in the HX raises the pressure too, mostly more slowly, but in a warm-up
+it can be as fast. There it takes three such holds in a row. The limit has not
+been tried on the machine. 30 minutes after the last lever pull the holds stop,
+the GiCar does one last boost and goes to standby half an hour later. A watchdog
+restarts the ESP32 if it hangs for 30 s.
 
 Shots, their count and their records follow the lever, not the relay.
 
@@ -137,7 +148,7 @@ for steam.
 
 ### Test at the machine
 
-Steps 1, 2, 4 and 6 have passed (24 and 25 December 2026). Steps 3 and 5 are
+Steps 1, 2, 4 and 6 have passed (24 and 25 December 2026). Steps 3, 5 and 7 are
 open, so brew mode is still off at power-on (`BREW_MODE_AT_POWER_ON`). Stay at
 the machine for this, with
 the Mara X device open in Home Assistant. **If the pump hums while the lever is
@@ -151,8 +162,9 @@ down, tap the tile back to steam, or switch the machine off.**
 | 4 | Take about 200 ml from the hot water tap, tile on BREW | At the next release, within two minutes, the pump refills the boiler |
 | 5 | When the tile says TOO HOT: flush as described above | The pump stops by itself. Two minutes later the event `flush result` shows an HX of about 92-96 °C. Nothing new in the shot card |
 | 6 | Tap the tile to STEAM | *Heating element* on, about 126 °C within two minutes |
+| 7 | Switch the cold machine on and tap the tile to BREW straight away | After about ten minutes the event says `hold: warm-up`, and the steam stays below about 130 °C. `GiCar keeps heating in its warm-up` means that it does not take a hold there: then it goes to 138 °C as before |
 
-If all six are right, set `BREW_MODE_AT_POWER_ON` to `true`.
+If all seven are right, set `BREW_MODE_AT_POWER_ON` to `true`.
 
 ## Power
 

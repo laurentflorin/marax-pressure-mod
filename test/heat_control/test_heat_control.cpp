@@ -21,8 +21,9 @@ static long map(long x, long a, long b, long c, long d) { return (x - a) * (d - 
 static bool signalToGicar = false;
 static void writeBrewRelay(bool on) { signalToGicar = on; }
 #include "heat_control.h"
+static float expandingBar();
 
-static float getPressure() { pressureReads++; return lastPressureBar = puckPressure; }
+static float getPressure() { pressureReads++; return lastPressureBar = puckPressure + expandingBar(); }
 static float activeTargetWeight() { return activeRecipe.yield; }
 
 static int failures = 0;
@@ -39,6 +40,8 @@ static int flushedMs = 0;
 static double probeSeconds = 45;
 static unsigned long boostUntil = 0, relayClosedUntil = 0, refillUntil = 0;
 static bool warmingUp = false, framesArrive = true, gicarSawSignal = false, dimmerShorted = false;
+static bool ignoresHoldsWhenCold = false;  // what the real one does in its warm-up is not known
+static float expanding = 0;          // bar on top, from water that gets warm
 static bool drainBoiler = false;     // the hot water tap took water: refill at the next chance
 static float flow = 0;
 static int lastTarget = 118;
@@ -54,6 +57,8 @@ static int timeouts = 0, longestSignalS = 0;
 static long pumplessShot = 0;        // passes of a shot without the GiCar's relay
 static int boosts = 0, fallingEdges = 0, risingEdges = 0, refills = 0;
 static std::vector<std::string> events;
+
+static float expandingBar() { return expanding; }
 
 static void gicar()
 {
@@ -77,6 +82,7 @@ static void gicar()
   }
   gicarSawSignal = signalToGicar;
   signalToGicar = signalToGicar && !timedOut;  // from here on: what it acts on
+  if (ignoresHoldsWhenCold && warmingUp && !brewSwitchStableOn) signalToGicar = false;
 
   if (warmingUp && hx >= 90) { warmingUp = false; boostUntil = testNowMs + 240000; }
   if (drainBoiler && !signalToGicar) { drainBoiler = false; refills++; refillUntil = testNowMs + 30000; }
@@ -186,7 +192,7 @@ static void shot(double seconds, float gps = 1.3f)
 // A warm machine at rest, nothing left over from the test before.
 static void machine(double s = 115, double h = 93)
 {
-  leverUp = false; framesArrive = true; dimmerShorted = false; drainBoiler = false; warmingUp = false;
+  leverUp = false; framesArrive = true; dimmerShorted = false; drainBoiler = false; warmingUp = false; expanding = 0;
   cleaningModeActive = false; pumpFault = false; brewModeOn = false; steamModeSinceMs = 0;
   flushCools = true; flushedMs = 0; probeSeconds = 45; flushEndMs = 0;
   run(400);  // whatever still runs, runs out
@@ -383,27 +389,104 @@ int main()
   check(pumpFault && !signalToGicar && !brewModeOn, "a pump that runs during a hold ends it");
   check(said("PUMP FAULT") && !strcmp(heatStateText(), "pump fault"), "...and says so");
   dimmerShorted = false; pumpAgainstClosedGroup = before;
+  machine(120, 99); setBrewMode(true); shot(30); run(5);
+  for (int i = 0; i < 200 * 50 && holdActive; i++) pass();
+  before = pumpAgainstClosedGroup; dimmerShorted = true; run(40);
+  check(pumpFault && !signalToGicar && (pumpAgainstClosedGroup - before) * 0.02 < 1,
+        "one that runs from the first moment of a hold too, after " + std::to_string((pumpAgainstClosedGroup - before) * 0.02) + " s");
+  dimmerShorted = false; pumpAgainstClosedGroup = before;
   setBrewMode(true);
   check(!brewModeOn, "no brew mode until a restart");
   setBrewMode(false); events.clear(); run(12 * 60);
   check(events.size() < 3 && !brewModeOn, "...not by itself either");
 
   printf("\nwarming up\n");
+  int caps[] = {0, 125, 75, 125, 76, 124, 81, 120, 87, 115, 88, 115, 93, 115, 104, 115};
+  bool capsRight = true;
+  int hxBefore = brewTemp;
+  for (int i = 0; i < 16; i += 2) { brewTemp = caps[i]; capsRight = capsRight && steamCap() == caps[i + 1]; }
+  brewTemp = hxBefore;
+  check(capsRight, "the cap falls from 125 C with a cold HX to 115 C from 88 C on");
+
+  machine(30, 25);
+  warmingUp = true;
+  double hot = hottest(20 * 60);
+  check(hot > 137 && risingEdges == 0, "without brew mode the cold start is left alone");
+
   machine(30, 25);
   warmingUp = true; setBrewMode(true);
-  double hot = hottest(20 * 60);
-  check(hot > 137, "the cold start is left alone");
-  run(20 * 60);
-  double late = hottest(3 * 60);
-  // From 138 °C at 1 °C a minute it is not at the cap yet. A boost would have
-  // taken it back to 126-128.
-  check(said("hold: boost") && late < 124, "the boost after it is not: down to " + std::to_string(late) + " C");
-  machine(80, 70);
+  size_t logCold = card[BREW_LOG_PATH].size(); uint32_t recordsCold = lastShotId; int countCold = shotCount;
+  run(8 * 60);
+  check(risingEdges == 0 && heatingElementOn, "in brew mode it heats without a break at first, there is time for a refill");
+  timeouts = longestSignalS = 0;
+  hot = hottest(28 * 60);  // the holds stop 30 minutes after the warm-up
+  check(hot > 124 && hot < 128.5, "...but not up to 138 C: " + std::to_string(hot) + " C");
+  check(said("hold: warm-up") && !said("keeps heating") && !pumpFault, "...with holds, which the history calls by their name");
+  check(!warmingUp && hx > 89.5 && hx < 95, "the HX gets warm and not too hot: " + std::to_string(hx) + " C");
+  check(steam > 111 && steam < 117.5, "...and the boiler is at the cap by then: " + std::to_string(steam) + " C");
+  check(timeouts == 0 && longestSignalS <= 121, "the GiCar never reaches its limit");
+  check(lastShotId == recordsCold && shotCount == countCold && card[BREW_LOG_PATH].size() == logCold, "none of it looks like a shot");
+
+  machine(30, 25);
+  warmingUp = true; setBrewMode(true); run(8 * 60);
+  for (int i = 0; i < 20 * 60 * 50 && !holdActive; i++) pass();
+  drainBoiler = true; run(135);
+  check(refills == 1, "a refill during the warm-up gets its chance within the usual two minutes");
+
+  machine(30, 25);
+  warmingUp = true; setBrewMode(true); run(8 * 60);
+  for (int i = 0; i < 20 * 60 * 50 && !holdActive; i++) pass();
+  run(30); while (testNowMs % 200) pass();
+  uint32_t coldBefore = lastShotId; int coldCount = shotCount;
+  shot(35); run(8);
+  check(lastShotId == coldBefore + 1 && shotCount == coldCount + 1 && recordOf(lastShotId) == recordOf(plainShot),
+        "a shot during the warm-up has the same record as any other, once");
+
+  machine(30, 25);
+  warmingUp = true; ignoresHoldsWhenCold = true; setBrewMode(true);
+  hot = hottest(20 * 60);
+  check(hot > 137 && said("GiCar keeps heating in its warm-up"), "a GiCar that takes no hold in its warm-up is left alone");
+  check(risingEdges == 1 || !warmingUp, "...after one attempt");
+  int attempts = 0;
+  for (auto &e : events) if (e.rfind("hold: warm-up", 0) == 0) attempts++;
+  check(attempts == 1, "...and only one");
+  for (int i = 0; i < 30 * 60 * 50 && !said("hold: boost"); i++) pass();
+  check(said("hold: boost") && !pumpFault, "...and held back again once it is warm");
+  ignoresHoldsWhenCold = false; warmupHoldsOff = false;
+
+  machine(91, 76);
   setBrewMode(true);
-  shot(3); run(90);
+  shot(3); run(60);
   check(!holdActive && heatingElementOn, "a machine woken from standby may heat");
-  run(12 * 60);
-  check(hottest(5 * 60) < 124, "...until the HX is warm, then the cap applies");
+  double hottestHx = 0; hot = 0;
+  for (int i = 0; i < 25 * 60 * 50; i++) { pass(); hot = std::max(hot, steam); hottestHx = std::max(hottestHx, hx); }
+  check(hot < 126, "...but not up to 128 C: " + std::to_string(hot) + " C");
+  check(hottestHx < 94 && hx > 89.5, "...so the HX stops where it should: " + std::to_string(hx) + " C, at most " + std::to_string(hottestHx) + " C");
+
+  machine(30, 25);
+  warmingUp = true; setBrewMode(true); run(8 * 60);
+  auto jump = [&]() {
+    for (int i = 0; i < 20 * 60 * 50 && !holdActive; i++) pass();
+    run(5); expanding = 4.1f; run(3); expanding = 0;
+  };
+  events.clear(); jump();
+  check(!holdActive && !pumpFault && brewModeOn && said("pressure jumped in the warm-up"), "water expanding in the warm-up ends a hold, but is no pump fault");
+  jump(); check(!pumpFault, "...nor is it the second time");
+  for (int i = 0; i < 20 * 60 * 50 && !holdActive; i++) pass();
+  run(130); jump();
+  check(!pumpFault, "...and a hold without a jump starts the count afresh");
+  jump(); jump();
+  check(pumpFault && !signalToGicar && said("PUMP FAULT"), "three in a row are one");
+  warmupPressureJumps = 0;
+
+  machine(30, 25);
+  warmingUp = true; setBrewMode(true); run(8 * 60);
+  before = pumpAgainstClosedGroup; dimmerShorted = true;
+  for (int i = 0; i < 20 * 60 * 50 && !pumpFault; i++) pass();
+  double pumped = (pumpAgainstClosedGroup - before) * 0.02;
+  check(pumpFault && !signalToGicar && !brewModeOn && pumped < 3,
+        "a dimmer that is really broken is found in the warm-up too, after " + std::to_string(pumped) + " s of pump in all");
+  dimmerShorted = false; pumpAgainstClosedGroup = before; warmupPressureJumps = 0;
 
   printf("\nsteam mode\n");
   machine(119, 96); setBrewMode(true); shot(30); run(60);

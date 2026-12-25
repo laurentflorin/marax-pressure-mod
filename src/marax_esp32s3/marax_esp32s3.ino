@@ -823,13 +823,20 @@ bool shotCutOff = false;
 // Heat up to here, then hold again. The HX settles at 92-93 °C with the steam at
 // 113-116 °C and at 96-97 °C with 120-125 °C (eleven days of history).
 const int HOLD_CAP_STEAM_C = 115;
-const int HOLD_RELEASE_STEAM_C = 112;   // let the GiCar heat from here
-// ...or earlier when a shot has cooled the HX to this, unless the boiler is
-// still hotter than that. Not higher: the HX settles at about 92 °C by itself,
-// and every release costs a relay cycle.
+// While the HX is still cold the boiler may be hotter, which warms it up faster:
+// this hot up to the first HX temperature, then less and less, and the cap above
+// from the second one on. Without any limit the boiler is at 128-138 °C by the
+// time the HX is warm, and it only loses about 1 °C a minute. In a model fitted to
+// 42 warm-ups the HX gets to 90 °C four minutes later than stock from cold, and
+// stays at 90-94 °C twelve minutes earlier.
+const int WARMUP_CAP_STEAM_C = 125;
+const int WARMUP_CAP_HX_C = 75;
+const int HOLD_CAP_HX_C = 88;
+const int HOLD_RELEASE_BELOW_CAP_C = 3; // this far below the cap the GiCar may heat again,
+// ...or already here while the HX is no warmer than this. Not higher: it settles
+// at about 92 °C by itself, and every release costs a relay cycle.
 const int HOLD_RELEASE_HX_C = 90;
-const int HOLD_RELEASE_HX_STEAM_C = 113;
-const int HOLD_MIN_HX_C = 85;           // colder: still warming up, leave it alone
+const int HOLD_RELEASE_HX_BELOW_CAP_C = 2;
 // The GiCar's steam targets: 112/118 at rest, 126/128 in a boost, 136/138
 // while it warms up from cold.
 const int BOOST_TARGET_MIN_C = 120;
@@ -842,6 +849,9 @@ const unsigned long SIGNAL_MAX_MS = 120000;
 const unsigned long SHOT_RENEW_MS = 60000;  // on for longer than this: a shot gets a fresh signal,
 const unsigned long SIGNAL_GAP_MS = 500;    // after a break this long, so it cannot run into the limit
 const unsigned long PUMP_REQUEST_LAG_MS = 1000;  // until the frames show what the signal did
+// Whether the GiCar takes a "shot" during its warm-up to 138 °C is not known. If
+// its frames do not show one after this long, it is left alone until it is warm.
+const unsigned long WARMUP_HOLD_TAKEN_MS = 8000;
 const unsigned long HOLD_IDLE_LIMIT_MS = 30UL * 60UL * 1000UL;  // no holds this long after the last lever pull
 // Time for the GiCar to refill the boiler. It heats meanwhile, about 8 °C a
 // minute, and a two-minute hold only loses about 2 °C. So above the cap the
@@ -862,6 +872,15 @@ const float HOLD_PRESSURE_JUMP_BAR = 3.0f;
 const int HOLD_PRESSURE_SLOTS = 4;
 const unsigned long HOLD_PRESSURE_SLOT_MS = 500;
 const unsigned long HOLD_PRESSURE_SETTLE_MS = 2000;
+// A dimmer that is broken already when the hold begins has the pressure up before
+// that. So for this long it is also compared with the pressure at the beginning,
+// but not right after the lever came down: that alone made it jump to 3.6 bar.
+const unsigned long HOLD_PRESSURE_START_MS = 5000;
+// While the machine warms up, water that expands does the same: on 2026-12-25
+// the pressure went from 3.2 to 7.3 bar within 5 s without the pump. Letting go
+// stops a pump at once, so there it takes this many holds in a row before it
+// counts as a fault.
+const int WARMUP_PRESSURE_JUMPS_MAX = 3;
 
 // Flush. At rest the HX probe shows 92-93 °C. When it is far above that in brew
 // mode, the tile offers a flush: after a tap the next lever pull only runs until
@@ -913,6 +932,8 @@ unsigned long signalLastedMs = 0;   // and how long the signal had been on when 
 bool signalPumpSeen = false;        // the GiCar has asked for the pump since the signal went on
 bool shotRenewing = false;          // a shot has begun and waits for its fresh signal
 bool pumpFault = false;        // no more holds until the next restart
+int warmupPressureJumps = 0;   // holds in a row that ended with one
+bool warmupHoldsOff = false;   // the GiCar did not take one, until the next restart
 bool heatLeverWasUp = false;
 unsigned long holdStartMs = 0;
 unsigned long holdReleasedMs = 0;     // 0 = no hold since the lever was last up
@@ -924,6 +945,7 @@ float holdPressure[HOLD_PRESSURE_SLOTS];
 int holdPressureSlot = 0;
 unsigned long holdPressureSlotMs = 0;
 float holdMaxBar = 0.0f;
+float holdStartBar = -1.0f;    // -1 = began as the lever came down
 // A shot that starts during a hold shows whether the GiCar limits how long a
 // "shot" may take: it would drop its pump request in the middle.
 unsigned long shotAfterHoldMs = 0;    // how long the hold before this shot was
@@ -5079,9 +5101,10 @@ void handleHeatModeTap()
   }
 }
 
-static void beginHold(bool pulse, const char *why)
+static void beginHold(bool pulse, const char *why, bool leverCameDown)
 {
   unsigned long now = millis();
+  holdStartBar = leverCameDown ? -1.0f : getPressure();
   dimmerBlocked = true;
   setPumpBrightness(0);
   holdActive = true;
@@ -5114,6 +5137,10 @@ static bool pumpRunsInHold(float bar)
   if (bar > holdMaxBar)
   {
     holdMaxBar = bar;
+  }
+  if (holdStartBar >= 0.0f && now - holdStartMs < HOLD_PRESSURE_START_MS && bar - holdStartBar > HOLD_PRESSURE_JUMP_BAR)
+  {
+    return true;
   }
   // Right after a shot the pressure still settles.
   if (now - holdStartMs < HOLD_PRESSURE_SETTLE_MS)
@@ -5186,12 +5213,34 @@ static bool holdPossible()
          lastValidFrameMs != 0 && now - lastValidFrameMs <= HOLD_FRAME_TIMEOUT_MS;
 }
 
+// How hot the steam boiler may get in brew mode, which depends on the HX.
+static int steamCap()
+{
+  if (brewTemp >= HOLD_CAP_HX_C) return HOLD_CAP_STEAM_C;
+  if (brewTemp <= WARMUP_CAP_HX_C) return WARMUP_CAP_STEAM_C;
+  return HOLD_CAP_STEAM_C + (WARMUP_CAP_STEAM_C - HOLD_CAP_STEAM_C) * (HOLD_CAP_HX_C - brewTemp) /
+                                (HOLD_CAP_HX_C - WARMUP_CAP_HX_C);
+}
+
+// The GiCar's own warm-up from cold, up to 138 °C.
+static bool gicarWarmingUp()
+{
+  return steamTargetTemp >= WARMUP_TARGET_MIN_C;
+}
+
 // Why the GiCar should heat now, or NULL while the boiler is warm enough.
 static const char *boilerNeedsHeat()
 {
-  if (steamTemp <= HOLD_RELEASE_STEAM_C) return "boiler cooled down";
-  if (brewTemp <= HOLD_RELEASE_HX_C && steamTemp <= HOLD_RELEASE_HX_STEAM_C) return "HX cooled down";
+  if (steamTemp <= steamCap() - HOLD_RELEASE_BELOW_CAP_C) return "boiler cooled down";
+  if (brewTemp <= HOLD_RELEASE_HX_C && steamTemp <= steamCap() - HOLD_RELEASE_HX_BELOW_CAP_C) return "HX needs heat";
   return NULL;
+}
+
+// The GiCar goes on heating for its warm-up, whatever it is told.
+static bool warmupHoldRefused()
+{
+  return gicarWarmingUp() && !holdIsPulse && pumpRequestCurrent() &&
+         millis() - signalChangedMs >= WARMUP_HOLD_TAKEN_MS && (!signalPumpSeen || heatingElementOn);
 }
 
 // Why a running hold has to end, or NULL to go on.
@@ -5213,11 +5262,10 @@ static const char *holdEndReason()
   return boilerNeedsHeat();
 }
 
-// Whether there is something to hold back: brew mode, and a machine that is
-// warm and in use.
+// Whether there is something to hold back: brew mode, and a machine in use.
 static bool holdUseful()
 {
-  return brewModeOn && holdPossible() && brewTemp >= HOLD_MIN_HX_C &&
+  return brewModeOn && holdPossible() && !(warmupHoldsOff && gicarWarmingUp()) &&
          millis() - heatActivityMs < HOLD_IDLE_LIMIT_MS;
 }
 
@@ -5386,7 +5434,7 @@ bool heatControl(bool leverUp)
   shotRenewing = false;
   updateFlushOffer();
 
-  if (POWER_ON && steamTargetTemp >= WARMUP_TARGET_MIN_C)
+  if (POWER_ON && gicarWarmingUp())
   {
     heatActivityMs = now;  // the idle limit counts from the end of the warm-up
   }
@@ -5407,7 +5455,7 @@ bool heatControl(bool leverUp)
     bool signalGood = brewSignalOn && now - signalChangedMs < SIGNAL_MAX_MS && !gicarLetGo();
     if (signalGood && holdUseful() && boilerNeedsHeat() == NULL)
     {
-      beginHold(false, "lever down");
+      beginHold(false, "lever down", true);
     }
     else if (!signalGood)
     {
@@ -5426,14 +5474,25 @@ bool heatControl(bool leverUp)
     {
       // Letting go opens the GiCar's relay, which stops the pump whatever is
       // wrong with the dimmer.
+      if ((gicarWarmingUp() || brewTemp < HOLD_CAP_HX_C) && ++warmupPressureJumps < WARMUP_PRESSURE_JUMPS_MAX)
+      {
+        endHold("pressure jumped in the warm-up");
+        return false;
+      }
       pumpFault = true;
       brewModeOn = false;
       steamModeSinceMs = 0;
       homeSlotsUiDirty = true;
       endHold("PUMP FAULT, pressure rose during a hold");
     }
+    else if (warmupHoldRefused())
+    {
+      warmupHoldsOff = true;
+      endHold("GiCar keeps heating in its warm-up");
+    }
     else if (const char *reason = holdEndReason())
     {
+      warmupPressureJumps = 0;
       endHold(reason);
     }
   }
@@ -5447,12 +5506,11 @@ bool heatControl(bool leverUp)
   }
   // A refill of the boiler comes first.
   else if (!gicarPumpOn && !gicarRefilling() && (holdReleasedMs == 0 || now - holdReleasedMs >=
-                            (steamTemp > HOLD_CAP_STEAM_C ? HOLD_HOT_RELEASE_MS : HOLD_MIN_RELEASE_MS)))
+                            (steamTemp > steamCap() ? HOLD_HOT_RELEASE_MS : HOLD_MIN_RELEASE_MS)))
   {
-    if (holdUseful() && steamTemp >= HOLD_CAP_STEAM_C &&
-             steamTargetTemp >= BOOST_TARGET_MIN_C && steamTargetTemp < WARMUP_TARGET_MIN_C)
+    if (holdUseful() && steamTemp >= steamCap() && steamTargetTemp >= BOOST_TARGET_MIN_C)
     {
-      beginHold(false, "boost");
+      beginHold(false, gicarWarmingUp() ? "warm-up" : "boost", false);
     }
     else if (steamModeSinceMs != 0 && holdPossible() && steamTargetTemp < BOOST_TARGET_MIN_C &&
              steamTemp < STEAM_READY_C && boostPulses < BOOST_PULSES_MAX &&
@@ -5460,7 +5518,7 @@ bool heatControl(bool leverUp)
     {
       boostPulses++;
       lastBoostPulseMs = now;
-      beginHold(true, "steam mode");
+      beginHold(true, "steam mode", false);
     }
   }
 
