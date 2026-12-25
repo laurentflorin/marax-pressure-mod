@@ -82,11 +82,18 @@ The GiCar has a time limit of its own. In the first test, on 2026-12-24, it
 dropped its pump request about 150 s into a "shot" and started the boost, with
 the relay still closed. So:
 
-- The relay opens after two minutes at the latest, for 20 s, or 10 s while the
-  boiler is above 115 °C. The GiCar heats a little and can refill the boiler; as
-  long as it does (heater off although the steam is below its target), there is
-  no new hold. That makes about 12 relay cycles in the
-  half hour after a shot.
+- The relay opens after two minutes at the latest, for 20 s. The GiCar heats a
+  little and can refill the boiler; as long as it does (heater off although the
+  steam is below its target), there is no new hold. That makes about 12 relay
+  cycles in the half hour after a shot.
+- While the boiler is above its limit (115 °C with a warm HX), the relay only
+  opens for half a second, which starts the GiCar's limit afresh. Every 6 minutes
+  it opens for 10 s, for a refill. On 2026-12-25 it still was 10 s every time: the
+  GiCar put back nearly all the heat, and the boiler took 12-15 minutes from 127 to
+  121 °C, where a stock machine takes 4. In a simulation fitted to that afternoon
+  it now gets from 128 to 115 °C in about 12 minutes instead of 39. If the GiCar
+  does not show its pump request 8 s after such a break, it may have begun a
+  refill in it, and the hold ends (`GiCar did not go on`).
 - The two minutes include the shot before the hold.
 - A shot that starts when the relay has been closed for more than a minute gets
   half a second with the relay open first, so the limit starts afresh. The pump
@@ -158,18 +165,18 @@ for steam.
 
 ### Test at the machine
 
-Steps 1, 2, 4 and 6 have passed (24 and 25 December 2026). Steps 3, 5 and 7 are
-open, so brew mode is still off at power-on (`BREW_MODE_AT_POWER_ON`). Stay at
-the machine for this, with
-the Mara X device open in Home Assistant. **If the pump hums while the lever is
+Steps 1, 4 and 6 have passed (24 and 25 December 2026). Steps 2 (the short breaks
+are new), 3, 5 and 7 are open, so brew mode is still off at power-on
+(`BREW_MODE_AT_POWER_ON`). Stay at the machine for this, with the Mara X device
+open in Home Assistant. **If the pump hums while the lever is
 down, tap the tile back to steam, or switch the machine off.**
 
 | # | Do | Expect |
 | --- | --- | --- |
 | 1 | Tile on STOCK HEAT, pull a normal shot | *Heat control event*: `pump request on throughout`. `never on` means the field is something else |
-| 2 | Tap the tile to BREW, pull a second shot, lower the lever and wait 10 min | *Heat control* alternates between `holding` for up to 2 min and `brew` for 10-20 s. The event says `released: time limit`, never `GiCar let go`. Pump silent, steam settles at 112-116 °C and the HX at 92-94 °C, from a hot start only after 20 min or more, *Line pressure* does not jump |
-| 3 | Pull a shot when it has said `holding` for at least 90 s | The pump starts about half a second late, the shot runs to its weight and is recorded once. The event says `signal renewed` and `on throughout`. `dropped at … s` means that the break was too short for the GiCar (`SIGNAL_GAP_MS`) |
-| 4 | Take about 200 ml from the hot water tap, tile on BREW | At the next release, within two minutes, the pump refills the boiler |
+| 2 | Tap the tile to BREW, pull a second shot, lower the lever and wait 10 min | Above 115 °C *Heat control* says `holding` for 6 min, with `hold: signal renewed` every 2 min and the steam falling by about 1 °C a minute. Below, it alternates between `holding` for up to 2 min and `brew` for 20 s. The event never says `GiCar let go`. Pump silent, steam settles at 112-117 °C and the HX at 92-94 °C, from a hot start only after 20 min or more |
+| 3 | Pull a shot 90 s or more after the last `hold` event | The pump starts about half a second late, the shot runs to its weight and is recorded once. The event says `signal renewed` and `on throughout`. `dropped at … s` means that the break was too short for the GiCar (`SIGNAL_GAP_MS`) |
+| 4 | Take about 200 ml from the hot water tap, tile on BREW | At the next release, within two minutes, or six above 115 °C, the pump refills the boiler |
 | 5 | When the tile says TOO HOT: flush as described above | The pump stops by itself. Two minutes later the event `flush result` shows an HX of about 92-96 °C. Nothing new in the shot card |
 | 6 | Tap the tile to STEAM | *Heating element* on, about 126 °C within two minutes |
 | 7 | Switch the cold machine on and tap the tile to BREW straight away | After about ten minutes the event says `hold: warm-up`, and the steam stays below about 130 °C. `GiCar keeps heating in its warm-up` means that it does not take a hold there: then it goes to 138 °C as before |

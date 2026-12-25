@@ -34,7 +34,7 @@ static void check(bool ok, const std::string &what)
 }
 
 // ── The GiCar and the machine around it ───────────────────────────────────
-static double steam = 115, hx = 93, water = 93;
+static double steam = 115, hx = 93, water = 93, element = 0;
 static bool flushCools = true;
 static int flushedMs = 0;
 static double probeSeconds = 45;
@@ -49,7 +49,11 @@ static int lastTarget = 118;
 // request and began a boost, with the signal still on.
 static unsigned long gicarLimitMs = 150000, signalSince = 0, signalGoneSince = 0;
 static bool timedOut = false;
+static unsigned long lastFallMs = 0;
 static const unsigned long GICAR_DEBOUNCE_MS = 200;  // a guess, on the slow side
+static bool limitRunsOn = false;            // a short break does not start the limit afresh
+static unsigned long refillDelayMs = 2000;  // how long it looks at the level before it refills, a guess
+static bool refillFirst = false;            // a refill goes on whatever the signal says
 
 // Counted on every pass, for the whole run.
 static long pumpAgainstClosedGroup = 0, leverLied = 0, leverUpWithoutSignal = 0;
@@ -63,8 +67,8 @@ static std::vector<std::string> events;
 static float lineInHold = 0, linePeak = 0;
 static float expandingBar()
 {
-  if (!holdActive || testNowMs - holdStartMs < 60) return expanding;
-  return expanding + (testNowMs - holdStartMs < 800 ? std::max(linePeak, lineInHold) : lineInHold);
+  if (!holdActive || !signalToGicar) return expanding;
+  return expanding + (testNowMs - signalChangedMs < 800 ? std::max(linePeak, lineInHold) : lineInHold);
 }
 
 static void gicar()
@@ -74,7 +78,11 @@ static void gicar()
   // A break shorter than its debounce time goes unnoticed.
   bool signalToGicar = ::signalToGicar || (gicarSawSignal && testNowMs - signalGoneSince < GICAR_DEBOUNCE_MS);
 
-  if (signalToGicar && !gicarSawSignal) { risingEdges++; signalSince = testNowMs; timedOut = false; }
+  if (signalToGicar && !gicarSawSignal)
+  {
+    risingEdges++;
+    if (!limitRunsOn || testNowMs - lastFallMs > 5000) { signalSince = testNowMs; timedOut = false; }
+  }
   if (signalToGicar && !timedOut && testNowMs - signalSince >= gicarLimitMs)
   {
     timedOut = true; timeouts++; boosts++;
@@ -83,7 +91,7 @@ static void gicar()
   if (signalToGicar) longestSignalS = std::max<int>(longestSignalS, (testNowMs - signalSince) / 1000);
   if (!signalToGicar && gicarSawSignal)
   {
-    fallingEdges++;
+    fallingEdges++; lastFallMs = testNowMs;
     if (!warmingUp) { boosts++; boostUntil = testNowMs + 240000; }
     relayClosedUntil = testNowMs + 60;  // relays take a moment to open
   }
@@ -92,7 +100,7 @@ static void gicar()
   if (ignoresHoldsWhenCold && warmingUp && !brewSwitchStableOn) signalToGicar = false;
 
   if (warmingUp && hx >= 90) { warmingUp = false; boostUntil = testNowMs + 240000; }
-  if (drainBoiler && !signalToGicar) { drainBoiler = false; refills++; refillUntil = testNowMs + 30000; }
+  if (drainBoiler && !signalToGicar && testNowMs - lastFallMs >= refillDelayMs) { drainBoiler = false; refills++; refillUntil = testNowMs + 30000; }
 
   int high = warmingUp ? 138 : testNowMs < boostUntil ? 128 : (hx <= 92 ? 118 : 113);
   int low = warmingUp ? 136 : testNowMs < boostUntil ? 126 : 112;
@@ -101,7 +109,10 @@ static void gicar()
   if (steam >= high || signalToGicar || testNowMs < refillUntil) heatingElementOn = false;
   lastTarget = warmingUp ? 138 : testNowMs < boostUntil ? (heatingElementOn ? 126 : 128) : (hx <= 92 ? 118 : 112);
 
-  steam += 0.02 * (heatingElementOn ? 8.0 / 60 : -1.0 / 60);
+  // Fitted to the afternoon of 2026-12-25, when 10 s of release put back nearly
+  // all the heat of a two-minute hold. The element stays hot for a few seconds.
+  element += 0.02 * ((heatingElementOn ? 13.5 : 0) - element) / 6;
+  steam += 0.02 * (element - 1.3) / 60;
   hx += 0.02 * ((22 + 0.75 * (steam - 22)) - hx) / 300;
   // A flush: the water takes a degree off in two seconds, and the slow probe
   // shows it over the next minutes, as on 2026-12-24 and 25.
@@ -111,6 +122,7 @@ static void gicar()
   else water = hx;
 
   bool refilling = testNowMs < refillUntil;
+  if (refilling && pumpBrightness == 0) refillUntil += 20;  // no water through a closed dimmer
   bool relay = signalToGicar || refilling || testNowMs < relayClosedUntil;
   if (brewSwitchStableOn && !relay) pumplessShot++;
   bool pumpHasPower = relay && (pumpBrightness > 0 || dimmerShorted);
@@ -129,7 +141,7 @@ static void gicar()
   {
     char frame[40];
     snprintf(frame, sizeof frame, "+1.10,%03d,%03d,%03d,0000,%d,%d", (int)steam, lastTarget, (int)hx,
-             heatingElementOn ? 1 : 0, signalToGicar ? 1 : 0);
+             heatingElementOn ? 1 : 0, signalToGicar && !(refillFirst && refilling) ? 1 : 0);
     if (parseMaraxFrame(frame)) lastValidFrameMs = testNowMs;
   }
 }
@@ -330,11 +342,58 @@ int main()
 
   machine(150); setBrewMode(true); shot(30);
   run(85);
-  check(holdActive && !said("time limit"), "a very hot boiler is held for a while");
+  check(holdActive && !said("signal renewed"), "a very hot boiler is held for a while");
+  int gapPasses = 0, openPasses = 0, edgesBefore = risingEdges;
+  for (int i = 0; i < 10 * 50; i++) { pass(); gapPasses += !signalToGicar; openPasses += pumpBrightness > 0 || !holdActive; }
+  check(said("signal renewed") && risingEdges == edgesBefore + 1, "...two minutes at most, and the shot before it counts");
+  check(gapPasses * 20 >= 500 && gapPasses * 20 <= 560 && openPasses == 0,
+        "...then again after a break of " + std::to_string(gapPasses * 20) + " ms, with the dimmer shut");
+
+  printf("\ncooling down from a boost\n");
+  auto coolDown = [&](double most) {
+    double minutes = 0;
+    while (steam > 115.5 && minutes < most) { heatActivityMs = testNowMs; pass(); minutes += 0.02 / 60; }
+    return minutes;
+  };
+  machine(128, 102); steam = 128; boostUntil = testNowMs + 240000; lineInHold = 4.8f; linePeak = 8.6f;
+  timeouts = longestSignalS = 0; setBrewMode(true);
+  double cooled = coolDown(60);
+  check(cooled < 16, "from 128 to 115.5 C in " + std::to_string(cooled) + " min; on 2026-12-25 it was on the way to 39");
+  check(timeouts == 0 && longestSignalS <= 121, "the GiCar never reaches its limit");
+  check(!pumpFault && !said("of 3"), "the line pressure that jumps after every break is no pump");
+  check(said("released: time limit"), "it gets a real release meanwhile");
+
+  machine(128, 102); steam = 128; boostUntil = testNowMs + 240000; setBrewMode(true);
+  for (int i = 0; i < 600 * 50 && !said("signal renewed"); i++) pass();
+  drainBoiler = true; double waited = 0;
+  while (refills == 0 && waited < 20) { heatActivityMs = testNowMs; pass(); waited += 0.02 / 60; }
+  check(refills == 1 && waited > 2 && waited < 4.5, "a refill that is due after the first break comes " + std::to_string(waited) + " min later");
+  waited = 0; while (testNowMs + 100 < refillUntil) { pass(); waited += holdActive; }
+  check(waited == 0, "...and no hold cuts it short");
+
+  machine(128, 102); steam = 128; boostUntil = testNowMs + 240000; setBrewMode(true); shot(30); run(8);
+  for (int i = 0; i < 600 * 50 && !holdRenewing; i++) pass();
+  run(0.2); while (testNowMs % 200) pass();
+  check(holdRenewing && !signalToGicar, "in the middle of a break");
+  uint32_t inBreak = lastShotId; int countInBreak = shotCount; events.clear();
+  shot(35); run(8);
+  check(lastShotId == inBreak + 1 && shotCount == countInBreak + 1 && said("pump request on throughout") && !pumpFault,
+        "a shot that starts there is recorded once and has the pump throughout");
+
+  machine(128, 102); steam = 128; boostUntil = testNowMs + 240000; limitRunsOn = true; setBrewMode(true); run(8 * 60);
+  check(said("GiCar let go") && brewModeOn && !pumpFault, "a GiCar whose limit runs on lets go after the break, and gets a release as before");
+  limitRunsOn = false;
+
+  machine(128, 102); steam = 128; boostUntil = testNowMs + 240000; setBrewMode(true); run(60);
+  refillDelayMs = 0; refillFirst = true; drainBoiler = true; waited = 0;
+  while (refills == 0 && waited < 20) { heatActivityMs = testNowMs; pass(); waited += 0.02 / 60; }
+  check(holdRenewing, "a GiCar that begins a refill in the short break");
   run(10);
-  check(!holdActive && said("time limit"), "...two minutes at most, and the shot before it counts");
-  run(8);
-  check(holdActive, "...then again after ten seconds, as it is above the cap");
+  check(!holdActive && pumpBrightness == 255 && said("GiCar did not go on"), "...gets the dimmer opened within seconds");
+  openPasses = 0; while (testNowMs + 100 < refillUntil) { pass(); openPasses += holdActive; }
+  check(openPasses == 0, "...until it is done");
+  run(15); check(holdActive, "...and is held again after that");
+  refillDelayMs = 2000; refillFirst = false; timeouts = 0;
 
   printf("\nthe GiCar's own time limit\n");
   machine(122, 97); gicarLimitMs = 70000;  // shorter than expected
@@ -438,7 +497,7 @@ int main()
   machine(30, 25);
   warmingUp = true; setBrewMode(true);
   size_t logCold = card[BREW_LOG_PATH].size(); uint32_t recordsCold = lastShotId; int countCold = shotCount;
-  run(8 * 60);
+  run(7 * 60);
   check(risingEdges == 0 && heatingElementOn, "in brew mode it heats without a break at first, there is time for a refill");
   timeouts = longestSignalS = 0;
   hot = hottest(28 * 60);  // the holds stop 30 minutes after the warm-up

@@ -851,13 +851,23 @@ const unsigned long SIGNAL_GAP_MS = 500;    // after a break this long, so it ca
 const unsigned long PUMP_REQUEST_LAG_MS = 1000;  // until the frames show what the signal did
 // Whether the GiCar takes a "shot" during its warm-up to 138 °C is not known. If
 // its frames do not show one after this long, it is left alone until it is warm.
-const unsigned long WARMUP_HOLD_TAKEN_MS = 8000;
+// And if they do not show one after a short break, it may have begun a refill in
+// it, which needs the dimmer open: then the hold is over.
+const unsigned long HOLD_TAKEN_MS = 8000;
 const unsigned long HOLD_IDLE_LIMIT_MS = 30UL * 60UL * 1000UL;  // no holds this long after the last lever pull
 // Time for the GiCar to refill the boiler. It heats meanwhile, about 8 °C a
 // minute, and a two-minute hold only loses about 2 °C. So above the cap the
 // release is shorter, or the boiler would get a little hotter every time.
 const unsigned long HOLD_MIN_RELEASE_MS = 20000;
 const unsigned long HOLD_HOT_RELEASE_MS = 10000;
+// Far above the cap even the short release is too long: the GiCar starts a boost
+// and puts back nearly all the heat that was lost since the one before. On
+// 2026-12-25 the boiler took 12-15 minutes from 127 to 121 °C, and 4 without brew
+// mode. So up there the signal only gets a break of SIGNAL_GAP_MS, which starts
+// the GiCar's limit afresh too (seen twice on 2026-12-24), and a real release for
+// a refill comes this often.
+const unsigned long REFILL_CHANCE_MS = 6UL * 60UL * 1000UL;
+const char *const HOLD_TIME_LIMIT = "time limit";
 const unsigned long HOLD_FRAME_TIMEOUT_MS = 10000;
 const unsigned long HOLD_ARM_MS = 100;      // dimmer off first, then the signal
 const unsigned long HOLD_REOPEN_MS = 300;   // signal off first, then the dimmer
@@ -927,10 +937,13 @@ unsigned long lastShotEndMs = 0;   // 0 = none since the restart
 bool brewModeOn = BREW_MODE_AT_POWER_ON;
 bool holdActive = false;       // the GiCar is told a shot is running, with the lever down
 bool holdIsPulse = false;      // ...only briefly, to set off a boost
+bool holdRenewing = false;     // the signal has its short break, the dimmer stays shut
+bool holdRenewed = false;      // ...or had it, after a signal the GiCar took for a shot
 volatile bool dimmerBlocked = false;
 bool brewSignalOn = false;     // what the GiCar is told
 unsigned long signalChangedMs = 0;  // when that last changed,
 unsigned long signalLastedMs = 0;   // and how long the signal had been on when it went off
+unsigned long gicarFreeMs = 0;      // when it last was off for long enough to refill
 bool signalPumpSeen = false;        // the GiCar has asked for the pump since the signal went on
 bool shotRenewing = false;          // a shot has begun and waits for its fresh signal
 bool pumpFault = false;        // no more holds until the next restart
@@ -5111,6 +5124,8 @@ static void beginHold(bool pulse, const char *why)
   setPumpBrightness(0);
   holdActive = true;
   holdIsPulse = pulse;
+  holdRenewing = false;
+  holdRenewed = false;
   holdStartMs = now;
   holdMaxBar = 0.0f;
   holdStartLowBar = 99.0f;
@@ -5124,11 +5139,20 @@ static void beginHold(bool pulse, const char *why)
   heatEvent("%s: %s, steam %d HX %d", pulse ? "boost pulse" : "hold", why, steamTemp, brewTemp);
 }
 
+// Goes on with a hold whose signal has been on for as long as it may be.
+static void renewHold()
+{
+  beginHold(false, "signal renewed");
+  holdRenewing = true;
+  holdRenewed = signalPumpSeen;
+}
+
 // Lets go of the signal. The dimmer opens HOLD_REOPEN_MS later.
 static void endHold(const char *why)
 {
   unsigned long now = millis();
   holdActive = false;
+  holdRenewing = false;
   holdReleasedMs = max(1UL, now);
   heatEvent("released: %s, after %lu s, steam %d HX %d, max %.1f bar, pump request %s", why,
             (now - holdStartMs) / 1000, steamTemp, brewTemp, holdMaxBar, gicarPumpOn ? "on" : "off");
@@ -5249,7 +5273,7 @@ static const char *boilerNeedsHeat()
 static bool warmupHoldRefused()
 {
   return gicarWarmingUp() && !holdIsPulse && pumpRequestCurrent() &&
-         millis() - signalChangedMs >= WARMUP_HOLD_TAKEN_MS && (!signalPumpSeen || heatingElementOn);
+         millis() - signalChangedMs >= HOLD_TAKEN_MS && (!signalPumpSeen || heatingElementOn);
 }
 
 // Why a running hold has to end, or NULL to go on.
@@ -5266,7 +5290,11 @@ static const char *holdEndReason()
   }
   if (!brewModeOn) return "steam mode";
   if (gicarLetGo()) return "GiCar let go";
-  if (brewSignalOn && now - signalChangedMs >= SIGNAL_MAX_MS) return "time limit";
+  if (holdRenewed && !signalPumpSeen && pumpRequestCurrent() && now - signalChangedMs >= HOLD_TAKEN_MS)
+  {
+    return "GiCar did not go on";
+  }
+  if (brewSignalOn && now - signalChangedMs >= SIGNAL_MAX_MS) return HOLD_TIME_LIMIT;
   if (now - heatActivityMs >= HOLD_IDLE_LIMIT_MS) return "machine not in use";
   return boilerNeedsHeat();
 }
@@ -5391,6 +5419,10 @@ bool heatControl(bool leverUp)
   {
     signalPumpSeen = true;
   }
+  if (!brewSignalOn && now - signalChangedMs >= HOLD_HOT_RELEASE_MS)
+  {
+    gicarFreeMs = now;
+  }
 
   if (leverUp)
   {
@@ -5409,6 +5441,7 @@ bool heatControl(bool leverUp)
       shotPumpRequested = false;
       shotPumpDroppedMs = 0;
       holdActive = false;
+      holdRenewing = false;
       holdReleasedMs = 0;
       dimmerBlocked = false;
       heatStateDirty = true;
@@ -5507,7 +5540,14 @@ bool heatControl(bool leverUp)
     else if (const char *reason = holdEndReason())
     {
       if (holdStartChecked) holdPressureAlarms = 0;
-      endHold(reason);
+      if (reason == HOLD_TIME_LIMIT && steamTemp > steamCap() && holdUseful() && now - gicarFreeMs < REFILL_CHANCE_MS)
+      {
+        renewHold();
+      }
+      else
+      {
+        endHold(reason);
+      }
     }
   }
   else if (dimmerBlocked)
@@ -5536,6 +5576,11 @@ bool heatControl(bool leverUp)
     }
   }
 
+  if (holdRenewing)
+  {
+    if (now - holdStartMs < SIGNAL_GAP_MS) return false;
+    holdRenewing = false;
+  }
   // Coming from rest the signal waits until the dimmer is off for certain.
   return holdActive && (brewSignalOn || now - holdStartMs >= HOLD_ARM_MS);
 }
