@@ -12,9 +12,9 @@ const cardSource = fs.readFileSync("homeassistant/marax-shot-card.js", "utf8");
 // Everything above the first class is dependency-free helper code.
 const helpers = cardSource.slice(0, cardSource.indexOf("class ShotChart"));
 const names = ["parseShot", "shotNumbers", "steadyWeights", "flowCurve", "beanAge", "firstOfSession",
-  "parseRating", "formatRating", "bestShot", "ratingFor", "checkRating", "axisTicks"];
+  "parseRating", "formatRating", "bestShot", "ratingFor", "checkRating", "axisTicks", "beanOf"];
 const { parseShot, shotNumbers, steadyWeights, flowCurve, beanAge, firstOfSession,
-        parseRating, formatRating, bestShot, ratingFor, checkRating, axisTicks } =
+        parseRating, formatRating, bestShot, ratingFor, checkRating, axisTicks, beanOf } =
   new Function(helpers + "\nreturn { " + names.join(", ") + " };")();
 
 let failures = 0;
@@ -23,6 +23,17 @@ function report(ok, label, detail) {
   console.log(`  ${ok ? "PASS" : "FAIL"}  ${label}${detail ? "  " + detail : ""}`);
 }
 const near = (a, b, by) => a !== null && Math.abs(a - b) <= (by || 0.05);
+
+// ── Beans ──────────────────────────────────────────────────────────────────
+console.log("\nshots and their beans");
+const withProfile = parseShot("id,000020\nrecipe,brasil\nr,name,Brasil\nr,profile,lever,1a2b3c4d,Lever, long\ns,0.01,2.00,0.00,0.00\ns,0.21,2.00,0.50,0.00\n");
+report(withProfile && withProfile.recipe.profile === "Lever, long", "the profile a shot was brewed by");
+const beans = { open: "", groups: { brasil: { name: "Brasil", stems: ["brasil", "brasil_strokes"] },
+                                    brasil_strokes: { name: "Brasil strokes", stems: ["brasil_strokes"] } } };
+report(beanOf("brasil", beans) === "brasil" && beanOf("brasil_strokes", beans) === "brasil", "a bean claims the shots of a recipe it had before");
+report(beanOf("brasil_strokes", { ...beans, open: "brasil_strokes" }) === "brasil_strokes" &&
+  beanOf("brasil_strokes", { ...beans, open: "brasil" }) === "brasil", "that recipe shows them too while it is open itself");
+report(beanOf("java", beans) === "java" && beanOf("java", { open: "", groups: {} }) === "java", "any other recipe is its own");
 
 // ── Records from the firmware ──────────────────────────────────────────────
 // Puts a parsed shot back into the firmware's words, without the recipe lines,

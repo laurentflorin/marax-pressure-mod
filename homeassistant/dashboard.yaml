@@ -4,7 +4,7 @@
 # Paste the whole file into a dashboard's raw configuration editor:
 #   Settings → Dashboards → (your dashboard) → ⋮ → Edit → ⋮ → Raw configuration editor
 #
-# The recipes and shots views need marax-recipe-card.js and marax-shot-card.js
+# The beans and profiles views need marax-recipe-card.js and marax-shot-card.js
 # registered as resources first — see doc/homeassistant/homeassistant.md.
 # Everything else uses built-in cards only, so the rest of the dashboard still
 # works if those cards are missing.
@@ -154,13 +154,18 @@ views:
             name: Heating
 
   # ────────────────────────────────────────────────────────────────────────
-  - title: Recipes
-    path: recipes
-    icon: mdi:notebook-outline
+  - title: Beans
+    path: beans
+    icon: mdi:coffee-outline
     cards:
-      - type: custom:marax-recipe-card
-        title: Recipes
+      - type: custom:marax-bean-card
+        title: Beans
         # prefix: marax   # only if you changed the MQTT topic prefix
+
+      # Shows the shots of the bean that is open in the card above.
+      - type: custom:marax-shot-card
+        title: Shots
+        # grind_entity: sensor.grinder_grind_position   # pre-fills the grind used
 
       # Every save, select, delete and tile change is answered here.
       - type: conditional
@@ -177,12 +182,13 @@ views:
 
       - type: markdown
         content: |-
-          A recipe is one coffee, dialled in: grind setting, dose, yield,
-          temperature switch position and its own pressure curve. **Use**
-          sets the machine up for it — the yield becomes the brew-by-weight
-          target. Up to three recipes can sit on the machine's home screen;
-          tapping one there does the same and opens the brew page, which
-          then shows what to grind, dose and set the switch to.
+          A bean is one coffee, dialled in: grind setting, dose, temperature
+          switch position and the profile it is brewed with. The output and
+          the amounts in the profile follow the dose. **Use** sets the
+          machine up for it — the output becomes the brew-by-weight target.
+          Up to three beans can sit on the machine's home screen; tapping
+          one there does the same and opens the brew page, which then shows
+          what to grind, dose and set the switch to.
 
 
           With **Brew by recipe** off the machine brews as a stock Mara X:
@@ -193,13 +199,12 @@ views:
           controller cannot turn either of them.
 
   # ────────────────────────────────────────────────────────────────────────
-  - title: Shots
-    path: shots
-    icon: mdi:chart-line
+  - title: Profiles
+    path: profiles
+    icon: mdi:chart-bell-curve-cumulative
     cards:
-      - type: custom:marax-shot-card
-        title: Shots
-        # grind_entity: sensor.grinder_grind_position   # pre-fills the grind used
+      - type: custom:marax-profile-card
+        title: Profiles
 
   # ────────────────────────────────────────────────────────────────────────
   - title: Diagnostics

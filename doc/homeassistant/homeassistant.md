@@ -31,6 +31,8 @@ Two levels of availability keep the history graphs honest:
   the MQTT *last will*, so the broker flips it to `offline` on its own if the
   controller is unplugged or loses WiFi — the entities grey out instead of
   showing a stale reading forever.
+- If the connection to the broker drops during a shot, the controller waits until the
+  lever is down before it connects again. Connecting can block it for up to 15 seconds.
 - The temperature, fast-heat, heating-element and diagnostic entities are
   additionally gated on `marax/sensor/power_state` being `1`. When the machine
   itself is switched off the firmware publishes zeros, and without this gate
@@ -103,7 +105,7 @@ With the [motorised grinder](../grinder/grinder.md), the automation in
 `homeassistant/grinder-follows-recipe.yaml` sets the grinder to the selected
 recipe's grind.
 
-The recipe card below is where recipes are made.
+The bean and profile cards below are where recipes are made.
 
 ### Topics
 
@@ -120,6 +122,7 @@ The recipe card below is where recipes are made.
 | `marax/recipe/delete/<name>` | subscribed | Any payload; deletes that recipe |
 | `marax/recipe/home/set` | subscribed | Up to three recipe names, comma separated, one per tile |
 | `marax/recipe/mode/set` | subscribed | `ON` or `OFF` |
+| `marax/profiles/<name>` | cards only, retained | A [profile](../recipes/recipes.md#beans-and-profiles). The machine does not read it |
 
 Every recipe is published in full, so the card has the whole library without
 asking for it. `marax/recipe/list` is the authority on what exists: a body can
@@ -208,16 +211,63 @@ hidden otherwise.
 When you update it later, bump a version in the resource URL
 (`/local/marax-recipe-card.js?v=2`), or browsers keep serving the old copy.
 
-Then add it to a dashboard:
+The file holds three cards. Add the first two to a dashboard, one page each:
 
 ```yaml
-type: custom:marax-recipe-card
+type: custom:marax-bean-card
 # prefix: marax    # only if you changed the MQTT topic prefix
 ```
+
+```yaml
+type: custom:marax-profile-card
+```
+
+The third, `custom:marax-recipe-card`, is the [older single page](#the-recipe-card).
 
 To check where a failure is: open `http://<home-assistant>:8123/local/marax-recipe-card.js`
 in a browser. A 404 means step 2 or 3. If it loads but the dashboard says
 *"Custom element doesn't exist: marax-recipe-card"*, it is step 4 or 5.
+
+#### The bean card
+
+One entry per coffee, with its dose, yield, ratio, grind, temperature switch,
+profile and home tile. **Use** sets the machine up for a bean. Click a bean to open
+it in place of the list; **‹ All beans** goes back.
+
+- **Profile** chooses what the pump does. **In** is your dose. The output and the
+  phases that end on grams or ml
+  [follow from them](../recipes/recipes.md#beans-and-profiles) as you type.
+- **Ratio** and **Out** start with the profile's ratio. Type another and this bean
+  keeps it, also with another dose. Empty the ratio to go back to the profile's.
+- The phases are listed with the numbers for this dose. They are edited on the
+  profile.
+- The profile may suggest a temperature switch position. It is only shown; a new
+  bean starts with it.
+- **Profile changed** means the profile was edited after this bean was saved. The bean
+  brews its old version until you press **Update** and save.
+- A recipe from before says **Own curve** or **Own phases**. **Make it a profile** turns
+  that into one, without changing what is brewed.
+- **Beans** holds what is known about the coffee, as described for the recipe card. It is
+  folded away once something is filled in.
+
+With the [shot card](#the-shot-card) on the same page, the open bean's shots, chart
+and rating are next to it.
+
+#### The profile card
+
+Lists the profiles and the beans that use each. A profile has a name, the dose and
+output it was written for, a suggested temperature switch, a note, and a curve or
+phases, edited as described for the recipe card. **fixed** next to an amount in grams or
+ml keeps it the same for every dose.
+
+Saving a profile never changes a bean. Deleting one does not either: its beans go
+on brewing their copy.
+
+#### The recipe card
+
+The older card, with bean and curve on one page. It works on the same recipes. A
+curve or phases edited here belong to that recipe alone, so it no longer has a
+profile.
 
 At the top, the card has the **Brew by recipe** switch and the selected
 recipe. Below, it lists every recipe with its dose, yield, ratio, grind and
@@ -226,7 +276,7 @@ temperature, and which home tile it is on.
 - **Use** sets the machine up for a recipe and switches brew by recipe on.
 - **Click a recipe** to edit it: name, grind, dose, yield (or type a ratio and
   the yield follows the dose), the temperature switch, the home-screen tile,
-  and the curve.
+  and the curve or the phases.
 - **The curve** is dragged: drag a point to move it, tap an empty part of the
   graph to add one, and use the row below it to type exact values, switch a
   point between ramp and jump, or remove it. A filled handle is a jump, an
@@ -235,6 +285,18 @@ temperature, and which home tile it is on.
   (classic 9 bar, pre-infusion ramp, blooming, declining, …) or another
   recipe's. The copy is independent: editing it never changes where it came
   from.
+- **The shot follows** either the curve or [phases](../recipes/recipes.md#phases).
+  Phases need firmware that knows them; older firmware brews the curve instead.
+  - Each phase has a name and says what the pump does: hold a pressure, give a
+    flow, or stay off. The other value can be given as a limit, and the pump can get
+    there gradually.
+  - **Next phase when** takes up to four conditions, such as *pressure reaches
+    3 bar*. The first one met ends the phase, or the time below them does.
+  - The arrows move a phase, **✕** removes it, **Add phase** adds one at the end.
+  - **Replace the phases with…** copies a built-in set or another recipe's phases.
+  - **Show the preview curve** opens the curve that the brew page draws before the
+    shot. The pump does not follow it.
+  - Switching to **Curve** and saving removes the phases from the recipe.
 - **Home screen tile** puts the recipe on tile 1, 2 or 3. A tile holds one
   recipe, so the card says which recipe it would replace.
 - **New recipe** starts from a flat 9 bar curve. The file name is made from the
@@ -270,7 +332,8 @@ It opens on the latest shot, ready to rate:
 
 - **Worse, same or better** compares it with the best shot of the same recipe so
   far. The first rated shot of a recipe has nothing to compare with and becomes
-  the best one.
+  the best one. With the bean card on the page, a bean's shots are compared across
+  profiles, and with those of its earlier recipes.
 - **Balance** and **Body** describe the taste. *Can't tell* is a fine answer.
 - **Dose used** and **Grind used** start with the recipe's values. Change them if
   you used something else.
@@ -297,7 +360,8 @@ Earlier versions kept pressure profiles in `/profiles` and had a profile
 card, a *Profile* select and a *Profile command result* sensor. The firmware
 no longer reads `/profiles`, and removes those two entities from Home
 Assistant itself when it connects. Delete `marax-profile-card.js` from
-`<config>/www/` and its resource entry. Old retained profile topics can be
+`<config>/www/` and its resource entry; today's profile card is in
+`marax-recipe-card.js`. Old retained profile topics can be
 cleared from the broker with:
 
 ```sh
@@ -315,15 +379,15 @@ dashboard. Paste it into **Settings → Dashboards → *your dashboard* → ⋮ 
 | View | What it holds |
 | --- | --- |
 | Machine | Brew and steam gauges, power and heating tiles, shot count, the selected recipe and the brew-by-recipe switch, a fast-heat countdown that appears only while it is running, and a three-hour temperature graph |
-| Recipes | The recipe card and the result of the last recipe command |
-| Shots | The shot card |
+| Beans | The bean card, the shots of the open bean, and the result of the last recipe command |
+| Profiles | The profile card |
 | Diagnostics | Every entity in plain rows, plus a reference table of the MQTT topics |
 
 The Machine view leads with two conditional banners, because "no reading" has
 two quite different causes here: the controller being offline (everything
 unavailable, via the MQTT last will) and the machine simply being switched off
 (temperatures unavailable by design, so they cannot drag the history graph down
-to 0 °C). Only the Recipes and Shots views need the custom cards; everything else
+to 0 °C). Only the Beans and Profiles views need the custom cards; everything else
 is built-in cards.
 
 The entity IDs assume Home Assistant slugged the device as `mara_x` — for

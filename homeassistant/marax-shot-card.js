@@ -16,6 +16,8 @@
  *   marax/shot/result            subscribed — the answer to the last rating
  *   marax/shot/rate/<number>     published  — a rating to store
  *
+ * Next to marax-bean-card it shows the shots of the bean that is open there.
+ *
  * Install: copy to <config>/www/marax-shot-card.js, then add it under
  * Settings → Dashboards → Resources as /local/marax-shot-card.js
  * (JavaScript module).
@@ -49,7 +51,7 @@ function parseShot(text) {
   const shot = {
     id: "", start: null, stem: "", stop: "", stopS: null, stopG: null, leverS: null, finalG: null,
     settled: true, scale: "", brewC: null, steamC: null, truncated: false,
-    recipe: { name: "", grind: "", dose: null, yield: null, temp: "", roasted: "" }, samples: [],
+    recipe: { name: "", grind: "", dose: null, yield: null, temp: "", roasted: "", profile: "" }, samples: [],
   };
   for (const rawLine of String(text).split("\n")) {
     const line = rawLine.trim();
@@ -65,6 +67,7 @@ function parseShot(text) {
       if (recipeKey === "name" || recipeKey === "grind" || recipeKey === "temp") shot.recipe[recipeKey] = recipeValue;
       else if (recipeKey === "dose" || recipeKey === "yield") shot.recipe[recipeKey] = numberOrNull(recipeValue);
       else if (recipeKey === "bean_roasted") shot.recipe.roasted = recipeValue;
+      else if (recipeKey === "profile") shot.recipe.profile = recipeValue.split(",").slice(2).join(",");
     } else if (key === "id") shot.id = value;
     else if (key === "start") shot.start = numberOrNull(value);
     else if (key === "recipe") shot.stem = value;
@@ -184,6 +187,16 @@ function formatRating(rating) {
   if (rating.exclude) out += "exclude,1\n";
   if (rating.note !== "") out += "note," + rating.note + "\n";
   return out;
+}
+
+// The bean a shot belongs to, from what the bean card says: { open, groups },
+// with groups[bean] = { name, stems }. A bean can claim the shots of recipes it
+// had before, even while those are still there. An old recipe that is open itself
+// shows its own.
+function beanOf(stem, beans) {
+  const open = beans.groups[beans.open];
+  if (open && open.stems.includes(stem)) return beans.open;
+  return Object.keys(beans.groups).find((bean) => bean !== stem && beans.groups[bean].stems.includes(stem)) || stem;
 }
 
 /*
@@ -452,6 +465,14 @@ class MaraxShotCard extends HTMLElement {
     this._waiter = null;
     this._subscriptions = [];
     this._built = false;
+    this._beans = { open: "", groups: {} };
+    this._onBeans = () => {
+      const open = this._beans.open;
+      this._beans = window.maraxBeans || { open: "", groups: {} };
+      this._newest = this._ids()[0] || "";
+      if (this._beans.open !== open && !this._dirty()) this._select(this._newest);
+      if (this._hass) this._render();
+    };
   }
 
   setConfig(config) {
@@ -474,10 +495,13 @@ class MaraxShotCard extends HTMLElement {
   }
 
   connectedCallback() {
+    window.addEventListener("marax-beans", this._onBeans);
+    this._onBeans();
     if (this._hass) this._subscribe();
   }
 
   disconnectedCallback() {
+    window.removeEventListener("marax-beans", this._onBeans);
     for (const handle of this._subscriptions) {
       if (typeof handle === "function") handle();
     }
@@ -564,13 +588,26 @@ class MaraxShotCard extends HTMLElement {
 
   // ── Model ───────────────────────────────────────────────────────────────
 
-  _ids() {
+  // Every shot, newest first.
+  _allIds() {
     // The list is the authority: a body can outlive its file on the broker.
     return (this._list || []).filter((id) => this._shots.has(id));
   }
 
+  // The shots to show: all, or those of the open bean.
+  _ids() {
+    const { open } = this._beans;
+    return this._allIds().filter((id) => !open || beanOf(this._shots.get(id).shot.stem, this._beans) === open);
+  }
+
   _sameRecipe(stem) {
-    return this._ids().filter((id) => this._shots.get(id).shot.stem === stem);
+    const bean = beanOf(stem, this._beans);
+    return this._ids().filter((id) => beanOf(this._shots.get(id).shot.stem, this._beans) === bean);
+  }
+
+  _beanName(shot) {
+    const bean = this._beans.groups[beanOf(shot.stem, this._beans)];
+    return bean ? bean.name : shot.recipe.name || shot.stem;
   }
 
   _best(stem, without) {
@@ -603,7 +640,7 @@ class MaraxShotCard extends HTMLElement {
     let grind = recipe.grind;
     // The grinder still stands where it was only for the shot just pulled.
     const state = this._grindEntity && this._hass.states && this._hass.states[this._grindEntity];
-    if (!rating && this._selected === this._newest && state && Number.isFinite(parseFloat(state.state)) &&
+    if (!rating && this._selected === this._allIds()[0] && state && Number.isFinite(parseFloat(state.state)) &&
         parseFloat(state.state) !== parseFloat(recipe.grind.replace(",", "."))) {
       grind = String(parseFloat(state.state));
     }
@@ -646,7 +683,8 @@ class MaraxShotCard extends HTMLElement {
     if (!current) {
       this._empty.textContent = this._status || (this._list === null
         ? "Waiting for the machine…"
-        : "No shots yet. Brew by recipe for at least 10 seconds and the shot appears here.");
+        : "No shots " + (this._beans.open ? "with " + this._beans.groups[this._beans.open].name + " " : "") +
+          "yet. Brew by recipe for at least 10 seconds and the shot appears here.");
       return;
     }
     const best = this._best(current.shot.stem);
@@ -667,10 +705,11 @@ class MaraxShotCard extends HTMLElement {
     if (shot.id === this._newest) this._name.appendChild(this._chip("Latest"));
 
     const about = [this._when(shot)];
+    if (shot.recipe.profile) about.push(shot.recipe.profile);
     if (shot.start !== null) about.push("shot " + Number(shot.id));
     const age = beanAge(shot);
     if (age !== null) about.push("beans " + age + (age === 1 ? " day" : " days") + " old");
-    if (firstOfSession(shot, this._ids().map((id) => this._shots.get(id).shot))) about.push("first after a break");
+    if (firstOfSession(shot, this._allIds().map((id) => this._shots.get(id).shot))) about.push("first after a break");
     this._about.textContent = about.join(" · ");
 
     const warnings = [];
@@ -733,10 +772,11 @@ class MaraxShotCard extends HTMLElement {
   }
 
   _renderHistory(shot, best) {
-    this._historyTitle.textContent = "Shots with " + (shot.recipe.name || shot.stem);
+    this._historyTitle.textContent = "Shots with " + this._beanName(shot);
     this._history.innerHTML = "";
     for (const id of this._sameRecipe(shot.stem)) this._history.appendChild(this._historyRow(id, best));
-    const others = this._ids().filter((id) => this._shots.get(id).shot.stem !== shot.stem);
+    const same = this._sameRecipe(shot.stem);
+    const others = this._ids().filter((id) => !same.includes(id));
     this._othersTitle.style.display = others.length ? "" : "none";
     this._others.innerHTML = "";
     for (const id of others) this._others.appendChild(this._historyRow(id, "", true));
@@ -747,13 +787,14 @@ class MaraxShotCard extends HTMLElement {
     const rating = this._ratings.get(id);
     const row = element("button", "shot" + (id === this._selected ? " selected" : ""));
     const title = element("div", "title");
-    title.appendChild(element("span", "", (withName ? (shot.recipe.name || shot.stem) + ", " : "") + this._when(shot)));
+    const name = shot.recipe.name || shot.stem;
+    title.appendChild(element("span", "", (withName || name !== this._beanName(shot) ? name + ", " : "") + this._when(shot)));
     if (id === best) title.appendChild(this._chip("Best", "on"));
     else if (rating && rating.exclude) title.appendChild(this._chip("Left out"));
     else if (rating && VERDICT_CHIPS[rating.verdict]) title.appendChild(this._chip(VERDICT_CHIPS[rating.verdict]));
     row.appendChild(title);
 
-    const facts = [];
+    const facts = shot.recipe.profile ? [shot.recipe.profile] : [];
     const grind = rating && rating.grind ? rating.grind : shot.recipe.grind;
     if (grind) facts.push("grind " + grind);
     if (shot.stopS !== null) facts.push(shot.stopS.toFixed(1) + " s");
@@ -926,7 +967,7 @@ class MaraxShotCard extends HTMLElement {
 
     this._historyTitle = add(element("h3"));
     this._history = add(element("div"));
-    this._othersTitle = add(element("h3", "", "Other recipes"));
+    this._othersTitle = add(element("h3", "", "Other shots"));
     this._others = add(element("div"));
     if (this._draft) this._fillFields();
   }

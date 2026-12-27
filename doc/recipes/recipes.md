@@ -12,8 +12,9 @@ same shot you did.
 | Temperature (0 / I / II) | Shown. The Mara X switch is mechanical, so this is guidance |
 | Pressure curve | **What the pump follows** |
 
-Recipes are made and edited in Home Assistant with the recipe card (see
-[the Home Assistant guide](../homeassistant/homeassistant.md#recipes)) and
+Recipes are made and edited in Home Assistant, as a [bean that uses a
+profile](#beans-and-profiles) (see
+[the Home Assistant guide](../homeassistant/homeassistant.md#recipes)), and
 stored on the SD card. Up to three of them can sit on the machine's home
 screen.
 
@@ -149,9 +150,9 @@ point,30.0,6.0,ramp
 | `yield` | Grams out, 1–150. Left out, the shot is not cut by weight |
 | `temp` | `0`, `I` or `II` (`1` and `2` work too) |
 | `point` | `point,<seconds>,<bar>[,ramp|jump]` — see below. At least two |
-
 | `phase` | What the pump does until something is measured, see [Phases](#phases). Left out: the shot follows the points |
 | `pump` | How the pump is driven, see [Pump strokes](#pump-strokes). Left out: dimmed, as always |
+
 `name` and `grind` run to the end of the line, commas included. Double quotes
 and backslashes are replaced by `'` and `/`, because they would break the
 display command that shows the text. Unknown keys are ignored by the firmware
@@ -160,7 +161,6 @@ and kept by the recipe card, so a note added by hand survives an edit.
 A recipe that fails to parse — no curve, or points out of order — is left out
 of the list entirely, so it can never end up on a home tile.
 
-### Bean details
 ### Pump strokes
 
 **Being tried out.** The pump makes one stroke per mains cycle, 50 a second.
@@ -231,6 +231,7 @@ time. **The last phase goes on until the shot ends**, whatever its time says.
   are, but the machine will refuse them too.
 - More flow than the pump gives, about 5 ml per second, simply means full power.
 
+### Bean details
 
 Notes about the coffee itself, all optional. The machine ignores them: they
 change neither the shot nor the [remembered time](#without-the-scale). They are
@@ -245,6 +246,35 @@ copied into every [shot record](shots.md), so shots can be compared later.
 | `bean_decaf`, `bean_frozen`, `prep_spray` | `yes`, or left out. The last one: beans sprayed with water before grinding |
 | `bean_bag` | Which bag of this coffee it is, left out for the first |
 | `roaster_dose`, `roaster_yield`, `roaster_time`, `roaster_temp` | What the roaster recommends: grams, grams, seconds (`28` or `25-30`), °C |
+
+### Beans and profiles
+
+In Home Assistant a recipe is a **bean**, and what the pump does comes from a
+**profile**: a pressure curve or phases, written for a reference dose. Each bean
+names its profile and its own dose. The rest follows:
+
+| | With another dose |
+| --- | --- |
+| Yield | Dose × the profile's ratio, or the bean's own ratio |
+| Ends of a phase in grams or ml | Grow and shrink with the yield, rounded to 0.1 |
+| The same, marked **fixed** | Stay. For water that fills the basket, not the coffee |
+| Pressure, flow, times, the curve | Stay |
+| Grind | Stays; the bean has its own |
+
+The machine knows nothing of this. It gets a complete recipe with the finished
+numbers. These lines only tell the card where they came from:
+
+| Key | Value |
+| --- | --- |
+| `profile` | `profile,<file name>,<version>,<name>` of the profile the numbers came from. The version changes with everything that is brewed, not with the name, the note or the suggested temperature |
+| `ratio` | The bean's own ratio. Left out, the profile's counts |
+| `fixed` | The ends that do not follow the dose, `fixed,1.1 4.2`: phase 1, first end, and phase 4, second end |
+| `bean_was` | File names of earlier recipes for the same bean, separated by spaces. Their shots count as this bean's |
+
+A profile is written like a recipe, with `dose` and `yield` as the reference and an
+optional `note`. It is not on the SD card: Home Assistant keeps it as a retained
+message on the MQTT broker, `marax/profiles/<file name>`. Should the broker lose
+them, every bean still brews and still adapts to its dose, from its own copy.
 
 One line may be 127 bytes long, key included, and the whole recipe 1023; an
 umlaut counts as two. The firmware refuses a recipe over either limit, so the
@@ -295,12 +325,13 @@ the card is simply not shown.
 
 `sd_card_examples/recipes/` has three example recipes and a tile file.
 
-## Why the curve is inside the recipe
+## Why each bean has its own copy of the profile
 
-A curve shared between recipes would mean that fine-tuning it for one coffee
-quietly changes another. Keeping the curve in the recipe makes every recipe
-self-contained, and dialling one in never touches the rest. New recipes start
-from one of the recipe card's built-in curves or a copy of another recipe's.
+If beans only pointed to a profile, fine-tuning it for one coffee would quietly
+change another. So every recipe holds its own copy, with the numbers for its
+dose. After a profile is edited, its beans show **Profile changed** and brew as
+before until you press **Update** and save. It also means a shot never depends on
+the broker or on Home Assistant.
 
 ## Testing
 
@@ -310,6 +341,7 @@ sh test/run.sh
 
 The recipe parser, the curve maths, the home-tile text and the tile file are
 tested on the host, and the recipe card is checked against the firmware: every
-example recipe and built-in starting curve is read by both, field by field and
-curve sample by curve sample, and must read back identically after the card
-has saved it. The length limits are tried against the firmware's parser too.
+example recipe and built-in starting curve is read by both, field by field,
+phase by phase and curve sample by curve sample, and must read back identically
+after the card has saved it. Profiles are adapted to other doses, and the firmware has to
+read the adapted amounts. Phase lines that one refuses, the other must refuse. The length limits are tried against the firmware's parser too.
