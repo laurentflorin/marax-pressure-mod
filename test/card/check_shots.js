@@ -42,7 +42,12 @@ const wrong = [];
 const shots = files.map((file) => {
   const text = fs.readFileSync(path.join(recordDir, file), "utf8");
   const shot = parseShot(text);
-  const original = text.split("\n").filter((l) => l && !l.startsWith("#") && !l.startsWith("r,")).join("\n") + "\n";
+  let kept = text.split("\n").filter((l) => l && !l.startsWith("#") && !l.startsWith("r,"));
+  // The card does not show the pump strokes and phases. It has to read past them.
+  if (kept.some((l) => l.startsWith("mains,"))) {
+    kept = kept.filter((l) => !/^(mains|pumped|p),/.test(l)).map((l) => (l.startsWith("s,") ? l.replace(/,\d+$/, "") : l));
+  }
+  const original = kept.join("\n") + "\n";
   if (!shot || rewrite(shot) !== original) wrong.push(file);
   else shotNumbers(shot);
   return shot;

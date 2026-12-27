@@ -18,6 +18,7 @@ static void checkNear(float got, float want, const char *what) {
 // curve, rejected when it does not describe one.
 static bool loadFromText(const std::string &text) {
   profilePointCount = 0;
+  brewPhaseCount = 0;
   resetRecipeScratch("test");
   return parseBodyLines(text.c_str()) && profilePointCount >= PROFILE_MIN_POINTS;
 }
@@ -254,6 +255,50 @@ int main() {
         "a point moved in time drops it");
   check(fingerprintOf(edited("point,8,9,jump", "point,8,9,ramp")) != original,
         "a jump made a ramp drops it");
+  check(fingerprintOf(timed + "pump,strokes\n") != original, "another way of driving the pump drops it");
+  check(fingerprintOf(timed + "pump,dimmed\n") == original, "...spelling out the usual one does not");
+
+  std::printf("\nphases\n");
+  brewPhaseCount = 0;
+  std::string phased = timed + "phase,Fill,12,flow=8,bar>3\r\nphase, Main ,60,flow=3.5,bar=8.6,ramp=60,from=measured\n";
+  check(loadFromText(phased) && brewPhaseCount == 2, "two phases next to the curve");
+  check(recipeScratch.pump == PUMP_STROKES, "they switch to pump strokes by themselves");
+  const BrewPhase &fill = brewPhases[0], &main = brewPhases[1];
+  check(!strcmp(fill.name, "Fill") && fill.seconds == 12 && fill.flow == 8 && fill.bar == 0 && fill.flowLeads &&
+        fill.endCount == 1 && fill.ends[0].what == 'b' && fill.ends[0].above && fill.ends[0].value == 3, "the first as written");
+  check(!strcmp(main.name, "Main") && main.flow == 3.5f && main.bar == 8.6f && main.flowLeads && main.rampSeconds == 60 &&
+        main.fromMeasured && main.endCount == 0, "the second as written");
+  check(profileTotalSeconds() > 0, "the curve is still there for the preview");
+  check(loadFromText(timed + "phase,A,9,bar=9,flow=2\n") && !brewPhases[0].flowLeads, "the one named first leads");
+  check(fingerprintOf(phased) != fingerprintOf(timed + "pump,strokes\n"), "phases drop the remembered time");
+  uint32_t withPhases = fingerprintOf(phased);
+  std::string other = phased;
+  other.replace(other.find("bar>3"), 5, "bar>2");
+  check(fingerprintOf(other) != withPhases, "so does another end");
+  check(fingerprintOf(phased) == withPhases, "the same phases keep it");
+  loadFromText(phased);
+  check(validateRecipeBody(timed.c_str()) && brewPhaseCount == 2 && !strcmp(brewPhases[1].name, "Main"),
+        "validating another recipe leaves the loaded phases alone");
+  check(!validateRecipeBody((timed + "phase,A,9,bar=9,volume>4\n").c_str()) && brewPhaseCount == 2, "a refused one too");
+  check(!loadFromText("phase,A,9,bar=9\n"), "phases without a curve are refused");
+  check(!loadFromText(timed + "pump,percent\nphase,A,9,bar=9\n"), "and with pump,percent");
+  check(loadFromText(timed) && brewPhaseCount == 0, "a recipe without them has none");
+
+  std::printf("\npump key\n");
+  auto pumpOf = [](const std::string &text) { return loadFromText(text) ? (int)recipeScratch.pump : -1; };
+  check(pumpOf(timed) == PUMP_DIMMED, "left out: dimmed, as before");
+  check(pumpOf(timed + "pump,strokes\r\n") == PUMP_STROKES, "strokes");
+  check(pumpOf(timed + "pump, percent\n") == PUMP_PERCENT, "percent");
+  check(pumpOf(timed + "pump,strokes and more\n") == PUMP_DIMMED, "anything else: dimmed");
+  {
+    std::ifstream f("test/pump_strokes/pump_test_water.csv");
+    std::stringstream text;
+    text << f.rdbuf();
+    check(pumpOf(text.str()) == PUMP_PERCENT && recipeScratch.yield == 0.0f &&
+          profileTargetPressureAt(5) == 10.0f && profileTargetPressureAt(20) == 7.5f &&
+          profileTargetPressureAt(30) == 5.0f && profileTargetPressureAt(40) == 2.5f &&
+          profileTargetPressureAt(60) == 0.0f, "the water test: 100, 75, 50, 25 %, then off");
+  }
 
   std::printf("\n%s\n", failures ? "FAILURES" : "all checks passed");
   return failures != 0;

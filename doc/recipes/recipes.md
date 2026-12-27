@@ -150,6 +150,8 @@ point,30.0,6.0,ramp
 | `temp` | `0`, `I` or `II` (`1` and `2` work too) |
 | `point` | `point,<seconds>,<bar>[,ramp|jump]` — see below. At least two |
 
+| `phase` | What the pump does until something is measured, see [Phases](#phases). Left out: the shot follows the points |
+| `pump` | How the pump is driven, see [Pump strokes](#pump-strokes). Left out: dimmed, as always |
 `name` and `grind` run to the end of the line, commas included. Double quotes
 and backslashes are replaced by `'` and `/`, because they would break the
 display command that shows the text. Unknown keys are ignored by the firmware
@@ -159,6 +161,76 @@ A recipe that fails to parse — no curve, or points out of order — is left ou
 of the list entirely, so it can never end up on a home tile.
 
 ### Bean details
+### Pump strokes
+
+**Being tried out.** The pump makes one stroke per mains cycle, 50 a second.
+Normally the dimmer trims every one of them. With a `pump` line the controller
+lets whole strokes through or leaves them out, and counts them. That makes it
+possible to work out the flow without a flow meter.
+
+| Line | Pump |
+| --- | --- |
+| `pump,strokes` | The curve is pressure, as usual, held by leaving strokes out |
+| `pump,percent` | For measuring only. The curve is a share of all strokes: 10 is every stroke, 5 every second one, 0 off. The pressure is not controlled, but above 9 bar the pump stops |
+
+The weight cut-off, the remembered time and the lever work as usual. The [shot
+record](shots.md) gets the stroke count. Add the line by hand; the recipe card
+keeps it. An unknown word means dimmed.
+
+`setPressure()` stays on its own offset for dimmed recipes. With `pump,strokes`
+the pressure settles on the curve itself, so the same recipe presses a little
+harder.
+
+#### Water per stroke
+
+The controller works out the flow as strokes per second times water per stroke,
+which falls with the pressure:
+
+> ml per stroke = 0.131 - 0.0082 x bar
+
+This is a straight line through two coffee shots at 6-8 bar and water runs near
+0 bar (2026-12-27). It is within about 5 % at 6-8 bar. 1-6 bar is interpolated,
+not measured. It is the water leaving the pump, not what reaches the cup.
+
+### Phases
+
+A curve fixes the pressure over time. Phases react to the puck instead: each one
+says what the pump does and what has to happen for the next one to begin.
+
+```csv
+phase,Fill,15,flow=6,bar>2
+phase,Soak,10,bar=2,flow<1
+phase,Ramp,8,bar=9,ramp=4,bar>8
+phase,Pour,60,bar=9,flow=2.5
+```
+
+`phase,<name>,<longest seconds>,<field>,<field>,…`, at most 10 phases, names up to
+19 bytes. The phase ends as soon as one of its ends is met, or after its longest
+time. **The last phase goes on until the shot ends**, whatever its time says.
+
+| Field | Meaning |
+| --- | --- |
+| `bar=2`, `flow=6` | Pressure in bar, pump flow in ml per second. With both, the first is the target and the second its limit: the pump does whichever needs less. Without `bar=` the limit is 9 bar |
+| `off` | Pump off |
+| `ramp=4` | The target moves to its value over this many seconds, starting at the target of the phase before |
+| `from=measured` | The ramp starts at the measured pressure or flow instead |
+| `bar>2`, `bar<1` | Ends at this pressure, averaged over the pump strokes |
+| `flow>1.4`, `flow<1` | Ends at this pump flow, once it has stayed there for 0.5 s, and not in the first 1.5 s |
+| `ml>10` | Ends after this much water was pumped in this phase |
+| `g>4` | Ends at this weight in the cup. Never met without the scale, so the phase ends on time |
+
+- The [yield](#files) still ends the shot by weight, and without the scale the
+  [remembered time](#without-the-scale) does.
+- The `point` lines are still needed. They are the preview on the brew page, and
+  what firmware without phases brews. Changing them does not change the phases.
+- Phases always run by [pump strokes](#pump-strokes). The `pump` line can be left out.
+- A phase line that is not understood rejects the whole recipe, unlike other lines.
+- The brew page's header shows the phase while the lever is up.
+- The [recipe card](../homeassistant/homeassistant.md#the-recipe-card) edits all of
+  this. Phases written by hand with a line it does not understand are kept as they
+  are, but the machine will refuse them too.
+- More flow than the pump gives, about 5 ml per second, simply means full power.
+
 
 Notes about the coffee itself, all optional. The machine ignores them: they
 change neither the shot nor the [remembered time](#without-the-scale). They are

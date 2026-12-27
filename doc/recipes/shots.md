@@ -50,12 +50,17 @@ s,0.20,3.00,0.92,0.00
 | `settled` | `0` when the weight was still rising five seconds after the pump went off. Left out otherwise |
 | `scale` | `ok`, or why its readings cannot be trusted |
 | `brew_c`, `steam_c` | The machine's temperatures at lever up |
+| `mains` | Only with a [`pump` line](recipes.md#pump-strokes): edges and zero crossings per second seen on the dimmer's signal. The second should be 100 |
+| `pumped` | Only by pump strokes: ml pumped until the pump went off, [worked out](recipes.md#water-per-stroke) from the strokes |
+| `p,…` | Only with [phases](recipes.md#phases), one line as each begins: seconds, name, what ended the one before (`bar`, `flow`, `ml`, `g`, `time`, or `lever` for the first), bar, ml per second, ml pumped so far |
 | `truncated` | `1` when the shot ran longer than the 600 samples (two minutes) kept |
 | `r,…` | The recipe file, line by line |
-| `s,…` | Seconds, target bar, measured bar, grams. Five a second, until the weight has settled. The target is 0 once the pump is off; grams are empty without the scale |
+| `s,…` | Seconds, target bar, measured bar, grams. Five a second, until the weight has settled. The target is 0 once the pump is off, and in a phase that gives no pressure; grams are empty without the scale. With a `pump` line in the recipe a fifth value follows: pump strokes since lever up |
 
 Weights are what the scale showed. A cup that was not tared is included.
-Pressure is the same reading the display shows.
+Pressure is the same reading the display shows. With a `pump` line it is the average since
+the last sample instead: every stroke is a pulse of about 1 bar, and single readings hit it or
+miss it.
 
 The date comes from the internet time server in `#define ntp_server`. Put your
 router's address there to keep the request in the house, if it serves NTP.

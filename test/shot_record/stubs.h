@@ -50,6 +50,16 @@ static float getPressure();  // in the test, it sets the sketch's lastPressureBa
 static int pumpBrightness = 255;
 static void setPumpBrightness(int b) { pumpBrightness = b; }
 static void setPressure(float bar) { getPressure(); pumpBrightness = bar > 0 ? 128 : 0; }
+static void resetStrokeControl() {}
+static void drivePumpByStrokes(float bar) { setPressure(bar); }
+// The phases themselves are tried out in test/pump_strokes.
+static int brewPhaseCount = 0;
+static struct { float bar; } phaseRun;
+static float strokeBar = 0.0f, pumpFlow = 0.0f, pumpedMl = 0.0f;
+static void startPhases();
+static void runPhases();
+static int headerWrites = 0;
+static void updateBrewHeader() { headerWrites++; }
 
 // ── SD card ───────────────────────────────────────────────────────────────
 static std::map<std::string, std::string> card;
@@ -163,6 +173,7 @@ static bool brewTimerActive = false, shotCutOff = false;
 static bool cleaningModeActive = false, cleaningRunActive = false, brewPreviewNeedsDraw = false;
 static int cleaningShots = 0, cleaningShotsWater = 0, shotCount = 0, brewTemp = 93, steamTemp = 124;
 static uint32_t zeroCrossCount = 0, lastZeroCrossCountDebug = 0;
+static uint32_t pumpStrokes = 0, mainsCrossings = 0;
 static unsigned long lastDimmerDebugMs = 0;
 static uint32_t testClock = 0;
 static uint32_t clockSeconds() { return testClock ? testClock + millis() / 1000 : 0; }

@@ -341,6 +341,42 @@ struct ProfilePoint
 ProfilePoint profilePoints[MAX_PROFILE_POINTS];
 int profilePointCount = 0;
 
+// Phases. Instead of fixing the pressure over time, a recipe can react to the
+// puck: each phase says what the pump does and which reading ends it, at the
+// latest after its time. The format is described in doc/recipes/recipes.md.
+// The points stay in the file, for the preview and for older firmware.
+#define MAX_PHASES 10
+#define PHASE_NAME_MAX_LEN 20
+#define PHASE_MAX_ENDS 4
+#define PHASE_MAX_FLOW 10.0f
+// The limit for a phase that gives no pressure.
+#define PHASE_DEFAULT_MAX_BAR 9.0f
+
+struct PhaseEnd
+{
+  char what;    // 'b' bar, 'f' ml/s, 'm' ml pumped in this phase, 'g' grams in the cup
+  bool above;   // ends at or above the value, otherwise at or below
+  float value;
+};
+
+struct BrewPhase
+{
+  char name[PHASE_NAME_MAX_LEN];
+  float seconds;       // over after this long whatever happens, except the last phase
+  bool off;            // pump off
+  float bar;           // 0 when not given
+  float flow;          // ml/s, 0 when not given
+  bool flowLeads;      // flow is the target and bar its limit, otherwise the other way round
+  float rampSeconds;   // the target is reached over this long, 0 for at once
+  bool fromMeasured;   // the ramp starts at the reading, otherwise at the target before
+  int endCount;
+  PhaseEnd ends[PHASE_MAX_ENDS];
+};
+
+// The active recipe's phases, 0 of them for a recipe that follows its curve.
+BrewPhase brewPhases[MAX_PHASES];
+int brewPhaseCount = 0;
+
 // SD and display globals
 #define RECIPE_NAME_MAX_LEN 32
 #define MAX_PATH_LEN 64
@@ -416,6 +452,11 @@ Preferences preferences;
 #define RECIPE_DOSE_MAX_G 40.0f
 #define RECIPE_YIELD_MAX_G 150.0f
 #define RECIPE_TEMP_UNSET -1
+// How a recipe drives the pump, its `pump` key. Without one the dimmer trims
+// every half-wave, as it always has. See "Pump strokes" further down.
+#define PUMP_DIMMED  0
+#define PUMP_STROKES 1  // pump,strokes — the curve is bar, held by skipping strokes
+#define PUMP_PERCENT 2  // pump,percent — for measuring: 10 on the curve is every stroke, 5 every other
 #define RECIPE_HOME_SLOTS 3
 // Which recipe sits on which home-screen tile. Kept apart from the recipes
 // themselves so a tile can only ever hold one recipe, and moving a recipe onto
@@ -437,6 +478,7 @@ struct RecipeInfo
   float dose;                        // grams in, 0 when not given
   float yield;                       // grams out, 0 when not given
   int temp;                          // 0, 1, 2 for the 0 / I / II switch, or RECIPE_TEMP_UNSET
+  uint8_t pump;                      // PUMP_DIMMED unless the recipe says otherwise
 };
 
 // Every valid recipe on the card, as of the last scanRecipes().
@@ -627,6 +669,18 @@ struct ShotSample
   uint16_t targetCbar;    // hundredths of a bar, 0 once the pump is off
   uint16_t pressureCbar;
   float grams;            // NAN without the scale
+  uint16_t strokes;       // since the lever went up; written for pump,strokes and pump,percent
+};
+
+// A phase as it began.
+struct ShotPhase
+{
+  uint32_t ms;
+  char name[PHASE_NAME_MAX_LEN];
+  const char *endedBy;    // what ended the one before, "lever" for the first
+  float bar;
+  float flow;
+  float ml;               // pumped since the lever went up
 };
 
 struct ShotRecord
@@ -646,6 +700,15 @@ struct ShotRecord
   const char *doubt;      // why the scale cannot be trusted, or NULL
   int brewC;
   int steamC;
+  uint8_t pump;           // the recipe's PUMP_... setting
+  uint32_t startStrokes;  // the interrupt's counters as the lever went up...
+  uint32_t startEdges;
+  uint32_t startCrossings;
+  float edgesPerS;        // ...and their rate over the shot
+  float crossingsPerS;
+  float pumpedMl;         // when the pump went off, 0 without counted strokes
+  int phaseCount;
+  ShotPhase phases[MAX_PHASES];
   char stem[RECIPE_NAME_MAX_LEN];
   char recipe[RECIPE_BODY_MAX_LEN];
   int sampleCount;
@@ -660,6 +723,9 @@ ShotRecord *currentShot = NULL;
 unsigned long lastShotSampleMs = 0;
 // What getPressure() last returned.
 float lastPressureBar = 0.0f;
+// Everything it returned since the last sample, for shots by pump strokes.
+float recordPressureSum = 0.0f;
+uint32_t recordPressureReadings = 0;
 
 // The newest shot number on the card, 0 when there is none. Kept in NVS as
 // well, so a number is not used again after its file was deleted.
@@ -759,15 +825,103 @@ unsigned long pressureFilterPrimedAtMs = 0;
 bool shotCutOff = false;
 volatile uint8_t  pumpBrightness = 255;  // 0-255, 255 = full power (no dimming)
 volatile uint32_t zeroCrossCount = 0;    // Incremented in ISR, read in debug
+
+// Pump strokes. The pump is a piston on a diode: it makes one stroke per mains
+// cycle, and at a given pressure every full stroke moves about the same amount
+// of water. Letting whole cycles through or not, instead of trimming each one,
+// makes the flow proportional to the share of cycles let through, and the
+// strokes can be counted. Used only while pumpByStrokes is true; pumpBrightness
+// is then that share, 0-255. Every other path goes through setPumpBrightness(),
+// which ends it.
+//
+// The dimmer's signal may give one edge per zero crossing or two. Edges closer
+// than this belong to the same crossing.
+#define MAINS_SAME_CROSSING_US 5000
+volatile bool     pumpByStrokes = false;
+volatile bool     strokeFiring = false;    // this mains cycle is let through
+volatile uint32_t pumpStrokes = 0;         // let through since power-on
+volatile uint32_t mainsCrossings = 0;      // crossings seen, however many edges each gave
+volatile uint32_t lastCrossingUs = 0;
+volatile uint32_t strokeRemainder = 0;     // spreads the strokes evenly
+
 hw_timer_t *acTimer = NULL;
 portMUX_TYPE acTimerMux = portMUX_INITIALIZER_UNLOCKED;
 
+// Water per stroke against pressure, from the coffee shots at 6-8 bar and the
+// water runs near 0 bar of 2026-12-27; in between it is a straight line. How it
+// was measured is in doc/recipes/recipes.md. Good to about 5 % at 6-8 bar.
+#define STROKE_ML_AT_0_BAR 0.131f
+#define STROKE_ML_PER_BAR  0.0082f
+#define STROKES_PER_S      50.0f   // every mains cycle let through
+// The flow is averaged over about this long. Single strokes are too coarse.
+#define PUMP_FLOW_SMOOTH_S 0.5f
+// As of the last control interval.
+float strokeBar = 0.0f;       // average pressure
+float pumpFlow = 0.0f;        // ml/s, from the strokes counted
+float pumpedMl = 0.0f;        // since the lever went up
+uint32_t strokesCounted = 0;  // how far into pumpStrokes pumpedMl goes
+
+// Phases while they run. A pressure that is reached at full pump first dips the
+// flow, whatever the puck takes, so a flow only ends a phase that has settled,
+// and only once it has stayed there for a moment.
+#define PHASE_FLOW_SETTLE_MS 1500
+#define PHASE_FLOW_STAYS_MS   500
+
+struct PhaseRun
+{
+  int index;
+  unsigned long startMs;
+  float startMl;                  // pumpedMl as it began
+  float rampFrom;                 // the leading target as it began
+  float bar;                      // asked for right now, 0 for no pressure given
+  float flow;                     // likewise
+  bool flowEnd;                   // an end on the flow is met...
+  unsigned long flowEndSinceMs;   // ...since then
+};
+PhaseRun phaseRun;
+
+// Pairs the crossings up into mains cycles, and decides at the start of each one
+// whether the pump gets it. Any two half-waves in a row will do: one of them
+// moves the piston.
+void IRAM_ATTR trackMainsCycle() {
+  uint32_t nowUs = micros();
+  if (nowUs - lastCrossingUs < MAINS_SAME_CROSSING_US) {
+    return;
+  }
+  lastCrossingUs = nowUs;
+  mainsCrossings = mainsCrossings + 1;
+  if (mainsCrossings & 1) {
+    return;  // the second half of the cycle
+  }
+
+  strokeFiring = false;
+  if (pumpByStrokes) {
+    uint32_t remainder = strokeRemainder + pumpBrightness;
+    if (remainder >= 255) {
+      remainder -= 255;
+      strokeFiring = true;
+      pumpStrokes = pumpStrokes + 1;
+    }
+    strokeRemainder = remainder;
+  }
+}
+
 void IRAM_ATTR zeroCrossISR() {
   zeroCrossCount++;  // Count every half-cycle (debug: expect 100/s at 50 Hz)
+  trackMainsCycle();
 
   // Zero-cross detected — start timer for TRIAC trigger delay
   if (pumpBrightness == 0) {
     return;  // Off, don't trigger
+  }
+
+  if (pumpByStrokes) {
+    if (strokeFiring) {
+      digitalWrite(PUMP_PIN, HIGH);
+      delayMicroseconds(100);  // the same pulse as full power below
+      digitalWrite(PUMP_PIN, LOW);
+    }
+    return;
   }
   
   if (pumpBrightness == 255) {
@@ -798,6 +952,7 @@ void setPumpBrightness(uint8_t brightness) {
   portENTER_CRITICAL(&acTimerMux);
   uint8_t prev = pumpBrightness;
   pumpBrightness = brightness;
+  pumpByStrokes = false;
   portEXIT_CRITICAL(&acTimerMux);
 
   // Log every change so we can trace what is sent to the dimmer
@@ -816,6 +971,18 @@ void setPumpBrightness(uint8_t brightness) {
     else { Serial.print("  → TRIAC delay "); Serial.print(delayUs); Serial.print("µs"); }
     Serial.println();
   }
+}
+
+// Lets `share` of 255 mains cycles through to the pump, whole ones only.
+void setPumpStrokes(uint8_t share) {
+  portENTER_CRITICAL(&acTimerMux);
+  if (!pumpByStrokes) {
+    pumpByStrokes = true;
+    strokeFiring = false;
+    strokeRemainder = 127;  // the first stroke after half the usual gap
+  }
+  pumpBrightness = share;
+  portEXIT_CRITICAL(&acTimerMux);
 }
 
 void resumeIdleBoilerFill()
@@ -1623,6 +1790,131 @@ static void copyTrimmedValue(char *out, size_t outLen, const char *value)
   }
 }
 
+// A number and nothing after it.
+static bool parsePhaseNumber(const char *text, float highest, float *out)
+{
+  char *end;
+  float value = strtof(text, &end);
+  if (end == text || *end != '\0' || !(value >= 0.0f))
+  {
+    return false;
+  }
+  *out = value > highest ? highest : value;
+  return true;
+}
+
+// One field of a phase: `off`, `bar=3`, `flow=6.8`, `ramp=6`, `from=measured`,
+// or an end such as `bar>7.7` or `flow<3`.
+static bool parsePhaseOption(BrewPhase &phase, const char *option)
+{
+  if (strcmp(option, "off") == 0)
+  {
+    phase.off = true;
+    return true;
+  }
+  if (strcmp(option, "from=measured") == 0)
+  {
+    phase.fromMeasured = true;
+    return true;
+  }
+
+  size_t length = strcspn(option, "=<>");
+  char sign = option[length];
+  if (sign == '\0')
+  {
+    return false;
+  }
+  char word[8];
+  if (length >= sizeof(word))
+  {
+    return false;
+  }
+  memcpy(word, option, length);
+  word[length] = '\0';
+  const char *number = option + length + 1;
+
+  if (sign == '=')
+  {
+    if (strcmp(word, "bar") == 0)
+    {
+      return parsePhaseNumber(number, PROFILE_MAX_BAR, &phase.bar);
+    }
+    if (strcmp(word, "flow") == 0)
+    {
+      phase.flowLeads = phase.bar <= 0.0f;
+      return parsePhaseNumber(number, PHASE_MAX_FLOW, &phase.flow);
+    }
+    if (strcmp(word, "ramp") == 0)
+    {
+      return parsePhaseNumber(number, PROFILE_MAX_SECONDS, &phase.rampSeconds);
+    }
+    return false;
+  }
+
+  if (phase.endCount >= PHASE_MAX_ENDS)
+  {
+    return false;
+  }
+  PhaseEnd &end = phase.ends[phase.endCount];
+  end.what = strcmp(word, "bar") == 0    ? 'b'
+             : strcmp(word, "flow") == 0 ? 'f'
+             : strcmp(word, "ml") == 0   ? 'm'
+             : strcmp(word, "g") == 0    ? 'g'
+                                         : '\0';
+  end.above = sign == '>';
+  // Water and coffee only ever become more.
+  if (end.what == '\0' || (!end.above && (end.what == 'm' || end.what == 'g')) ||
+      !parsePhaseNumber(number, 1000.0f, &end.value))
+  {
+    return false;
+  }
+  phase.endCount++;
+  return true;
+}
+
+// phase,<name>,<longest seconds>,<field>[,<field>...]
+//
+// Stricter than the rest of a recipe: a field that is not understood rejects
+// the file, because a phase without one of its ends brews something else.
+static bool parsePhaseLine(char *line)
+{
+  if (brewPhaseCount >= MAX_PHASES)
+  {
+    Serial.println("[SD] recipe has too many phases");
+    return false;
+  }
+
+  BrewPhase &phase = brewPhases[brewPhaseCount];
+  memset(&phase, 0, sizeof(phase));
+  strtok(line, ",");
+  const char *name = strtok(NULL, ",");
+  const char *seconds = strtok(NULL, ",");
+  if (name == NULL || seconds == NULL ||
+      !parsePhaseNumber(seconds, PROFILE_MAX_SECONDS, &phase.seconds) || phase.seconds <= 0.0f)
+  {
+    Serial.println("[SD] recipe phase without a name or a time");
+    return false;
+  }
+  copyTrimmedValue(phase.name, sizeof(phase.name), name);
+
+  for (const char *option = strtok(NULL, ","); option != NULL; option = strtok(NULL, ","))
+  {
+    if (!parsePhaseOption(phase, option))
+    {
+      Serial.print("[SD] recipe phase field not understood: "); Serial.println(option);
+      return false;
+    }
+  }
+  // Either off, or something for the pump to do.
+  if (phase.off == (phase.bar > 0.0f || phase.flow > 0.0f))
+  {
+    Serial.println("[SD] recipe phase needs either off, or bar= or flow=");
+    return false;
+  }
+  brewPhaseCount++;
+  return true;
+}
+
 // One line of a recipe. Curve lines go to parsePointLine(), the recipe keys
 // fill recipeScratch. Text values run to the end of the line, so a grind
 // setting written "2,4" survives intact. An unknown key is ignored rather
@@ -1638,6 +1930,10 @@ static bool parseRecipeLine(char *line)
   if (strncmp(line, "point,", 6) == 0)
   {
     return parsePointLine(line);
+  }
+  if (strncmp(line, "phase,", 6) == 0)
+  {
+    return parsePhaseLine(line);
   }
 
   *comma = '\0';
@@ -1671,13 +1967,22 @@ static bool parseRecipeLine(char *line)
     copyTrimmedValue(temp, sizeof(temp), value);
     recipeScratch.temp = parseRecipeTemp(temp);
   }
+  else if (strcmp(key, "pump") == 0)
+  {
+    char pump[10];
+    copyTrimmedValue(pump, sizeof(pump), value);
+    recipeScratch.pump = strcmp(pump, "strokes") == 0 ? PUMP_STROKES
+                       : strcmp(pump, "percent") == 0 ? PUMP_PERCENT
+                                                      : PUMP_DIMMED;
+  }
   return true;
 }
 
 // Splits a recipe body into lines and hands each to parseRecipeLine(). Returns
 // false on the first line that would corrupt the curve, or on a line too long
 // for the parser's buffer — that is malformed, not something to truncate
-// silently. The caller checks the point count.
+// silently. The caller checks the point count, and empties the points and
+// phases first.
 static bool parseBodyLines(const char *body)
 {
   const char *cursor = body;
@@ -1721,11 +2026,22 @@ static bool parseBodyLines(const char *body)
       return false;
     }
   }
+
+  if (brewPhaseCount > 0)
+  {
+    if (recipeScratch.pump == PUMP_PERCENT)
+    {
+      Serial.println("[SD] recipe has phases and pump,percent");
+      return false;
+    }
+    // Phases need the flow, and only counted strokes give one.
+    recipeScratch.pump = PUMP_STROKES;
+  }
   return true;
 }
 
-// Parses a body with the real reader, then puts back the curve that was
-// loaded before. Validating with the same code that will later read the file
+// Parses a body with the real reader, then puts back the curve and phases that
+// were loaded before. Validating with the same code that will later read the file
 // off the card is the point: nothing can be accepted here and rejected on
 // reload. The caller resets recipeScratch first and finds the result there;
 // the pump's curve is untouched either way.
@@ -1734,12 +2050,18 @@ static bool validateRecipeBody(const char *body)
   ProfilePoint savedPoints[MAX_PROFILE_POINTS];
   int savedCount = profilePointCount;
   memcpy(savedPoints, profilePoints, sizeof(savedPoints));
+  static BrewPhase savedPhases[MAX_PHASES];  // a kilobyte, too much for the stack
+  int savedPhaseCount = brewPhaseCount;
+  memcpy(savedPhases, brewPhases, sizeof(savedPhases));
 
   profilePointCount = 0;
+  brewPhaseCount = 0;
   bool ok = parseBodyLines(body) && profilePointCount >= PROFILE_MIN_POINTS;
 
   memcpy(profilePoints, savedPoints, sizeof(profilePoints));
   profilePointCount = savedCount;
+  memcpy(brewPhases, savedPhases, sizeof(brewPhases));
+  brewPhaseCount = savedPhaseCount;
   return ok;
 }
 
@@ -2035,13 +2357,19 @@ bool loadRecipe(const char *stem)
   ProfilePoint previousPoints[MAX_PROFILE_POINTS];
   int previousCount = profilePointCount;
   memcpy(previousPoints, profilePoints, sizeof(previousPoints));
+  static BrewPhase previousPhases[MAX_PHASES];
+  int previousPhaseCount = brewPhaseCount;
+  memcpy(previousPhases, brewPhases, sizeof(previousPhases));
   profilePointCount = 0;
+  brewPhaseCount = 0;
   resetRecipeScratch(wanted);
 
   if (!parseBodyLines(sdTextBuffer) || profilePointCount < PROFILE_MIN_POINTS)
   {
     memcpy(profilePoints, previousPoints, sizeof(profilePoints));
     profilePointCount = previousCount;
+    memcpy(brewPhases, previousPhases, sizeof(brewPhases));
+    brewPhaseCount = previousPhaseCount;
     Serial.print("[RECIPE] Rejected "); Serial.println(path);
     return false;
   }
@@ -2051,7 +2379,8 @@ bool loadRecipe(const char *stem)
 
   Serial.print("[RECIPE] Loaded '"); Serial.print(activeRecipe.name);
   Serial.print("' — "); Serial.print(profilePointCount);
-  Serial.print(" points over "); Serial.print(profileTotalSeconds(), 1); Serial.println("s");
+  Serial.print(" points over "); Serial.print(profileTotalSeconds(), 1); Serial.print("s, ");
+  Serial.print(brewPhaseCount); Serial.println(" phases");
   loadRememberedShotTime();
   return true;
 }
@@ -2088,6 +2417,7 @@ void clearActiveRecipe()
   Serial.print("[RECIPE] '"); Serial.print(activeRecipe.name); Serial.println("' is no longer active");
   memset(&activeRecipe, 0, sizeof(activeRecipe));
   profilePointCount = 0;
+  brewPhaseCount = 0;
   activeShotSeconds = 0.0f;
   preferences.remove("recipe");
   updateBrewHeader();
@@ -2355,7 +2685,28 @@ uint32_t recipeShotFingerprint()
   fingerprint = fingerprint * 31u + (uint32_t)(activeRecipe.dose * 10.0f);
   fingerprint = fingerprint * 31u + (uint32_t)(activeRecipe.yield * 10.0f);
   fingerprint = fingerprint * 31u + (uint32_t)(activeRecipe.temp + 1);
-  return fingerprint * 31u + profileSegmentSignature();
+  fingerprint = fingerprint * 31u + profileSegmentSignature();
+  // Only when they are set, so the times remembered for other recipes stay valid.
+  if (activeRecipe.pump != PUMP_DIMMED)
+  {
+    fingerprint = fingerprint * 31u + activeRecipe.pump;
+  }
+  for (int i = 0; i < brewPhaseCount; i++)
+  {
+    const BrewPhase &phase = brewPhases[i];
+    fingerprint = fingerprint * 31u + (uint32_t)(phase.seconds * 10.0f);
+    fingerprint = fingerprint * 31u + (uint32_t)(phase.bar * 100.0f);
+    fingerprint = fingerprint * 31u + (uint32_t)(phase.flow * 100.0f);
+    fingerprint = fingerprint * 31u + (uint32_t)(phase.rampSeconds * 10.0f);
+    fingerprint = fingerprint * 31u + (phase.off ? 1u : 0u) + (phase.flowLeads ? 2u : 0u) +
+                  (phase.fromMeasured ? 4u : 0u);
+    for (int e = 0; e < phase.endCount; e++)
+    {
+      fingerprint = fingerprint * 31u + (uint8_t)phase.ends[e].what + (phase.ends[e].above ? 128u : 0u);
+      fingerprint = fingerprint * 31u + (uint32_t)(phase.ends[e].value * 100.0f);
+    }
+  }
+  return fingerprint;
 }
 
 // NVS keys are at most 15 characters and a file name may be 31, so a time is
@@ -2665,6 +3016,16 @@ void shotRecordStart()
   record->doubt = NULL;
   record->brewC = brewTemp;
   record->steamC = steamTemp;
+  record->pump = activeRecipe.pump;
+  record->startStrokes = pumpStrokes;
+  recordPressureSum = 0.0f;
+  recordPressureReadings = 0;
+  record->startEdges = zeroCrossCount;
+  record->startCrossings = mainsCrossings;
+  record->edgesPerS = 0.0f;
+  record->crossingsPerS = 0.0f;
+  record->pumpedMl = 0.0f;
+  record->phaseCount = 0;
   strcpy(record->stem, activeRecipe.stem);
   strcpy(record->recipe, activeRecipeText);
   record->sampleCount = 0;
@@ -2695,10 +3056,39 @@ void shotRecordSample()
 
   ShotSample &sample = currentShot->samples[currentShot->sampleCount++];
   sample.ms = now - currentShot->startMs;
-  float target = currentShot->pumpStopped ? 0.0f : profileTargetPressureAt(sample.ms / 1000.0f);
+  float target = currentShot->pumpStopped ? 0.0f
+                 : brewPhaseCount > 0     ? phaseRun.bar
+                                          : profileTargetPressureAt(sample.ms / 1000.0f);
   sample.targetCbar = (uint16_t)(target * 100.0f + 0.5f);
-  sample.pressureCbar = (uint16_t)(lastPressureBar * 100.0f + 0.5f);
+  float bar = lastPressureBar;
+  if (currentShot->pump != PUMP_DIMMED && recordPressureReadings > 0)
+  {
+    // 200 ms is ten mains cycles, so single readings all fall on the same
+    // moment of a stroke: with the pulse or without it, never the average.
+    bar = recordPressureSum / recordPressureReadings;
+  }
+  recordPressureSum = 0.0f;
+  recordPressureReadings = 0;
+  sample.pressureCbar = (uint16_t)(bar * 100.0f + 0.5f);
   sample.grams = scaleHasWeight() ? currentWeight : NAN;
+  sample.strokes = (uint16_t)(pumpStrokes - currentShot->startStrokes);
+}
+
+// The next phase of the recipe begins.
+void shotRecordPhase(const char *name, const char *endedBy)
+{
+  if (currentShot == NULL || !currentShot->used || currentShot->phaseCount >= MAX_PHASES)
+  {
+    return;
+  }
+
+  ShotPhase &phase = currentShot->phases[currentShot->phaseCount++];
+  phase.ms = millis() - currentShot->startMs;
+  strcpy(phase.name, name);
+  phase.endedBy = endedBy;
+  phase.bar = strokeBar;
+  phase.flow = pumpFlow;
+  phase.ml = pumpedMl;
 }
 
 // The pump went off, for the reason given. Only the first one counts: lowering
@@ -2713,6 +3103,7 @@ void shotRecordStop(const char *reason)
   currentShot->pumpStopped = true;
   currentShot->stop = reason;
   currentShot->stopMs = millis() - currentShot->startMs;
+  currentShot->pumpedMl = currentShot->pump == PUMP_STROKES ? pumpedMl : 0.0f;
   currentShot->stopGrams = scaleHasWeight() ? currentWeight : NAN;
   currentShot->doubt = shotTimeDoubt;
   if (shotTimeDoubt == NULL && !scaleHasWeight())
@@ -2750,6 +3141,12 @@ void shotRecordLeverDown()
   shotRecordStop("lever");
   currentShot->leverDown = true;
   currentShot->leverMs = millis() - currentShot->startMs;
+  if (currentShot->leverMs > 0)
+  {
+    float seconds = currentShot->leverMs / 1000.0f;
+    currentShot->edgesPerS = (zeroCrossCount - currentShot->startEdges) / seconds;
+    currentShot->crossingsPerS = (mainsCrossings - currentShot->startCrossings) / seconds;
+  }
 
   if (currentShot->stopMs < SHOT_RECORD_MIN_MS)
   {
@@ -2824,6 +3221,23 @@ static bool writeShotRecord(const char *path, uint32_t id, const ShotRecord &rec
   snprintf(line, sizeof(line), "brew_c,%d\nsteam_c,%d\n%s", record.brewC, record.steamC,
            record.truncated ? "truncated,1\n" : "");
   put(line);
+  if (record.pump != PUMP_DIMMED)
+  {
+    snprintf(line, sizeof(line), "mains,%.1f,%.1f\n", record.edgesPerS, record.crossingsPerS);
+    put(line);
+  }
+  if (record.pumpedMl > 0.0f)
+  {
+    snprintf(line, sizeof(line), "pumped,%.1f\n", record.pumpedMl);
+    put(line);
+  }
+  for (int i = 0; i < record.phaseCount; i++)
+  {
+    const ShotPhase &phase = record.phases[i];
+    snprintf(line, sizeof(line), "p,%.1f,%s,%s,%.2f,%.2f,%.1f\n", phase.ms / 1000.0f, phase.name,
+             phase.endedBy, phase.bar, phase.flow, phase.ml);
+    put(line);
+  }
 
   // The recipe as it was, so a later edit cannot change what this shot used.
   char recipeLine[RECIPE_LINE_MAX_LEN + 4];
@@ -2847,6 +3261,10 @@ static bool writeShotRecord(const char *path, uint32_t id, const ShotRecord &rec
     if (!isnan(sample.grams))
     {
       n += snprintf(line + n, sizeof(line) - n, "%.2f", sample.grams);
+    }
+    if (record.pump != PUMP_DIMMED)
+    {
+      n += snprintf(line + n, sizeof(line) - n, ",%u", (unsigned)sample.strokes);
     }
     snprintf(line + n, sizeof(line) - n, "\n");
     put(line);
@@ -3710,6 +4128,13 @@ void tryReconnectMqtt()
     return;
   }
 
+  // With the broker gone, connect() can block for up to 15 seconds: no pressure
+  // control and no weight cut-off for that long. It waits until the lever is down.
+  if (brewActive || readRawBrewSwitchOn())
+  {
+    return;
+  }
+
   if (!wifiConnected || WiFi.status() != WL_CONNECTED)
   {
     return;
@@ -3941,6 +4366,8 @@ float getPressure()
   // Kept here rather than by the callers, so the shot record sees every
   // reading there is, including those after the pump was cut.
   lastPressureBar = Pressure;
+  recordPressureSum += Pressure;
+  recordPressureReadings++;
   return Pressure;
 }
 
@@ -4253,6 +4680,233 @@ void setPressure(float targetValue)
   setPumpBrightness(pumpValue);
 }
 
+// Holds the pressure by skipping strokes. A plain PI controller on the pressure
+// the display shows, so unlike setPressure() it needs no offset and settles on
+// the target whatever the puck lets through. Gains were chosen on a simulated
+// machine (test/pump_strokes), not yet tuned on the real one.
+#define STROKE_CONTROL_INTERVAL_MS 40
+#define STROKE_GAIN_PER_BAR   0.6f   // share of full pump per bar of error
+#define STROKE_GAIN_PER_BAR_S 0.5f   // and per bar of error left standing for a second
+// pump,percent ignores the pressure, so it stops here.
+#define STROKE_PERCENT_MAX_BAR 9.0f
+float strokeIntegral = 0.0f;
+// Each stroke is a pressure pulse of about 1 bar, and the interval above is two
+// mains cycles. A single reading would always meet the same moment of a stroke
+// and hold that at the curve, so the control uses the average since last time.
+float strokePressureSum = 0.0f;
+uint32_t strokePressureReadings = 0;
+unsigned long lastStrokeControlMs = 0;
+
+float strokeMl(float bar)
+{
+  return max(0.02f, STROKE_ML_AT_0_BAR - STROKE_ML_PER_BAR * bar);
+}
+
+// The lever went up.
+void resetStrokeControl()
+{
+  strokeIntegral = 0.0f;
+  strokePressureSum = 0.0f;
+  strokePressureReadings = 0;
+  lastStrokeControlMs = millis();
+  strokeBar = 0.0f;
+  pumpFlow = 0.0f;
+  pumpedMl = 0.0f;
+  strokesCounted = pumpStrokes;
+}
+
+// Takes one pressure reading per pass. True once per control interval, with the
+// averages above brought up to date and the time since the last one in `seconds`.
+static bool strokeControlDue(float pressure, float *seconds)
+{
+  strokePressureSum += pressure;
+  strokePressureReadings++;
+
+  unsigned long now = millis();
+  unsigned long elapsedMs = now - lastStrokeControlMs;
+  if (elapsedMs < STROKE_CONTROL_INTERVAL_MS)
+  {
+    return false;
+  }
+  lastStrokeControlMs = now;
+  *seconds = elapsedMs / 1000.0f;
+
+  strokeBar = strokePressureSum / strokePressureReadings;
+  strokePressureSum = 0.0f;
+  strokePressureReadings = 0;
+
+  uint32_t strokes = pumpStrokes;
+  float ml = (strokes - strokesCounted) * strokeMl(strokeBar);
+  strokesCounted = strokes;
+  pumpedMl += ml;
+  pumpFlow += (ml / *seconds - pumpFlow) * *seconds / (*seconds + PUMP_FLOW_SMOOTH_S);
+  return true;
+}
+
+// One control step towards `bar`, with at most `most` (0-1) of all strokes.
+static void holdPressure(float bar, float most, float seconds)
+{
+  float error = bar - strokeBar;
+  float share = STROKE_GAIN_PER_BAR * error + strokeIntegral;
+  // With the pump already at its most or off, more of the same would only have
+  // to be undone later.
+  bool stuck = (share >= most && error > 0.0f) || (share <= 0.0f && error < 0.0f);
+  if (!stuck)
+  {
+    strokeIntegral += STROKE_GAIN_PER_BAR_S * error * min(seconds, 0.2f);
+  }
+  strokeIntegral = constrain(strokeIntegral, 0.0f, most);
+  setPumpStrokes((uint8_t)(constrain(share, 0.0f, most) * 255.0f + 0.5f));
+}
+
+void drivePumpByStrokes(float curveValue)
+{
+  // Read on every pass, like setPressure() does: the filter in getPressure()
+  // counts calls, not time.
+  float pressure = getPressure();
+
+  if (activeRecipe.pump == PUMP_PERCENT)
+  {
+    float share = pressure > STROKE_PERCENT_MAX_BAR ? 0.0f : curveValue / 10.0f;
+    setPumpStrokes((uint8_t)(constrain(share, 0.0f, 1.0f) * 255.0f + 0.5f));
+    return;
+  }
+
+  float seconds;
+  bool due = strokeControlDue(pressure, &seconds);
+  if (curveValue <= 0.0f)
+  {
+    // A pause in the curve. What follows starts afresh.
+    strokeIntegral = 0.0f;
+    setPumpStrokes(0);
+    return;
+  }
+  if (due)
+  {
+    holdPressure(curveValue, 1.0f, seconds);
+  }
+}
+
+static void enterPhase(int index, const char *endedBy)
+{
+  const BrewPhase &phase = brewPhases[index];
+  float barBefore = index > 0 ? phaseRun.bar : 0.0f;
+  float flowBefore = index > 0 ? phaseRun.flow : 0.0f;
+
+  phaseRun.index = index;
+  phaseRun.startMs = millis();
+  phaseRun.startMl = pumpedMl;
+  phaseRun.rampFrom = phase.flowLeads ? (phase.fromMeasured ? pumpFlow : flowBefore)
+                                      : (phase.fromMeasured ? strokeBar : barBefore);
+  phaseRun.flowEnd = false;
+
+  Serial.print("[PHASE] "); Serial.print(phase.name);
+  Serial.print(" after "); Serial.print(endedBy);
+  Serial.print(" at "); Serial.print(strokeBar, 1);
+  Serial.print(" bar, "); Serial.print(pumpFlow, 1);
+  Serial.print(" ml/s, "); Serial.print(pumpedMl, 0); Serial.println(" ml");
+  shotRecordPhase(phase.name, endedBy);
+  // The brew page's header, until the lever goes down.
+  sendNextionCommand("profileMode.txt=\"" + nextionEscapedText(phase.name) + "\"");
+}
+
+// The lever went up.
+void startPhases()
+{
+  if (recipeInCharge() && brewPhaseCount > 0)
+  {
+    enterPhase(0, "lever");
+  }
+}
+
+// What ends the phase that is running now, or NULL.
+static const char *phaseEndedBy()
+{
+  if (phaseRun.index + 1 >= brewPhaseCount)
+  {
+    return NULL;  // the last one lasts until the weight, the time or the lever ends the shot
+  }
+
+  const BrewPhase &phase = brewPhases[phaseRun.index];
+  unsigned long now = millis();
+  unsigned long elapsedMs = now - phaseRun.startMs;
+  bool flowEnd = false;
+
+  for (int i = 0; i < phase.endCount; i++)
+  {
+    const PhaseEnd &end = phase.ends[i];
+    if (end.what == 'g' && !scaleHasWeight())
+    {
+      continue;
+    }
+    float reading = end.what == 'b'   ? strokeBar
+                    : end.what == 'f' ? pumpFlow
+                    : end.what == 'm' ? pumpedMl - phaseRun.startMl
+                                      : currentWeight;
+    if (end.above ? reading < end.value : reading > end.value)
+    {
+      continue;
+    }
+    if (end.what == 'f')
+    {
+      flowEnd = elapsedMs >= PHASE_FLOW_SETTLE_MS;
+      continue;
+    }
+    return end.what == 'b' ? "bar" : end.what == 'm' ? "ml" : "g";
+  }
+
+  if (flowEnd && !phaseRun.flowEnd)
+  {
+    phaseRun.flowEndSinceMs = now;
+  }
+  phaseRun.flowEnd = flowEnd;
+  if (flowEnd && now - phaseRun.flowEndSinceMs >= PHASE_FLOW_STAYS_MS)
+  {
+    return "flow";
+  }
+  return elapsedMs >= phase.seconds * 1000.0f ? "time" : NULL;
+}
+
+// Drives the pump through the recipe's phases, once per pass of loop().
+void runPhases()
+{
+  float seconds;
+  if (!strokeControlDue(getPressure(), &seconds))
+  {
+    return;
+  }
+
+  const char *endedBy = phaseEndedBy();
+  if (endedBy != NULL)
+  {
+    enterPhase(phaseRun.index + 1, endedBy);
+  }
+
+  const BrewPhase &phase = brewPhases[phaseRun.index];
+  phaseRun.bar = phase.bar;
+  phaseRun.flow = phase.flow;
+  if (phase.off)
+  {
+    strokeIntegral = 0.0f;
+    setPumpStrokes(0);
+    return;
+  }
+
+  float elapsed = (millis() - phaseRun.startMs) / 1000.0f;
+  if (elapsed < phase.rampSeconds)
+  {
+    float &target = phase.flowLeads ? phaseRun.flow : phaseRun.bar;
+    target = phaseRun.rampFrom + (target - phaseRun.rampFrom) * elapsed / phase.rampSeconds;
+  }
+
+  float most = 1.0f;
+  if (phase.flow > 0.0f)
+  {
+    most = min(1.0f, phaseRun.flow / (STROKES_PER_S * strokeMl(strokeBar)));
+  }
+  holdPressure(phase.bar > 0.0f ? phaseRun.bar : PHASE_DEFAULT_MAX_BAR, most, seconds);
+}
+
 // How long the profile runs: the time of its last point. Zero means nothing is
 // configured, which the callers treat as "no profiling".
 float profileTotalSeconds()
@@ -4434,6 +5088,11 @@ void pressureProfile()
     if (brewByWeightActive)
     {
       float pressureNow = getPressure();
+      if (activeRecipe.pump == PUMP_STROKES)
+      {
+        // Without the pulse of a single stroke, which would pick the next band.
+        pressureNow = strokeBar;
+      }
       if (currentWeight >= targetWeight - weightStopOffset(pressureNow))
       {
         // Start stability window from the exact moment target stop is triggered.
@@ -4479,8 +5138,24 @@ void pressureProfile()
     // shot. Cutting the pump here would end a brew-by-weight shot short
     // of its target whenever the profile is shorter than the shot takes.
     float target = profileTargetPressureAt(brewSecs);
+    if (brewPhaseCount > 0)
+    {
+      runPhases();
+      target = phaseRun.bar;
+    }
     writeSetBarValue(pressureToWave(target));
-    setPressure(target);
+    if (brewPhaseCount > 0)
+    {
+      // Done above.
+    }
+    else if (activeRecipe.pump == PUMP_DIMMED)
+    {
+      setPressure(target);
+    }
+    else
+    {
+      drivePumpByStrokes(target);
+    }
 
     if (brewSecs > totalProfileSeconds)
     {
@@ -4569,11 +5244,13 @@ void brewDetect()
       brewActive = true;
       shotCutOff = false;  // Fresh brew — clear the cut-off latch
       shotObserved = false;
+      resetStrokeControl();
       // The shot before may still have been settling. What the scale shows from
       // here on is not its weight.
       pendingObservation = false;
       startShotEvidence();
       shotRecordStart();
+      startPhases();
 
       if (recipeInCharge() && activeRecipe.yield > 0.0f && !(scaleConnected && lastWeightTime > 0))
       {
@@ -4611,6 +5288,10 @@ void brewDetect()
     if (wasBrewing)
     {
       shotRecordLeverDown();
+      if (brewPhaseCount > 0)
+      {
+        updateBrewHeader();       // It showed the phases
+      }
       shotCutOff = false;         // Clear cut-off latch for next brew
       resumeIdleBoilerFill();     // Unlock idle control and hand full pump control back to GiCar
       saveRememberedShotTime();   // Out of the shot, so the NVS write cannot hold up pump control

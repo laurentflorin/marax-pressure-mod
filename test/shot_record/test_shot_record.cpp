@@ -1,8 +1,31 @@
 #include "shot_record.h"
 #include <fstream>
 
-static float getPressure() { pressureReads++; return lastPressureBar = puckPressure; }
+static float pulseBar = 0.0f;   // on top in every other pass, like a pump stroke
+static float getPressure()
+{
+  pressureReads++;
+  lastPressureBar = puckPressure + (testNowMs % 40 == 0 ? pulseBar : 0.0f);
+  recordPressureSum += lastPressureBar;
+  recordPressureReadings++;
+  return lastPressureBar;
+}
 static float activeTargetWeight() { return activeRecipe.yield; }
+
+// Two phases, the second after 5 s.
+static void startPhases() { if (brewPhaseCount > 0) { phaseRun.bar = 0.0f; shotRecordPhase("Fill", "lever"); } }
+static void runPhases()
+{
+  setPressure(3.0f);
+  strokeBar = 6.2f;
+  pumpFlow = 2.05f;
+  pumpedMl += 0.1f;
+  if (phaseRun.bar == 0.0f && testNowMs - activeBrewingStart >= 5000)
+  {
+    phaseRun.bar = 6.2f;
+    shotRecordPhase("Extraction", "flow");
+  }
+}
 
 static int failures = 0;
 static void check(bool ok, const std::string &what)
@@ -25,6 +48,9 @@ static bool bothOnePerPass = true;
 static void pass()
 {
   testNowMs += 20;
+  zeroCrossCount += 4;   // a dimmer that gives two edges per crossing
+  mainsCrossings += 2;
+  if (brewActive && !shotCutOff && testNowMs % 40 == 0) pumpStrokes++;   // every other cycle
   if (brewActive && !shotCutOff) currentWeight += flow * 0.02f;
   else if (dripLeft > 0.0f) { float g = std::min(dripLeft, 0.02f); currentWeight += g; dripLeft -= g; }
   if (scaleConnected && testNowMs % 100 == 0)
@@ -161,6 +187,7 @@ int main(int argc, char **argv)
   check(tail > 28.0f, "the curve runs on after the pump stopped, until the weight settled");
   check(lastBar < 4.0f && lastBar > 0.0f, "...and shows the pressure falling, not frozen at the cut-off");
   check(logRows() == 1, "one shot, one row in the brew log");
+  check(value(1, "mains") == "-", "no pump strokes in the record of a dimmed shot");
 
   printf("\na shot the lever stops\n");
   testClock = 1798000000;
@@ -272,6 +299,44 @@ int main(int argc, char **argv)
   auto kept = card; card.clear(); preferences.values["shot_seq"] = 26; loadShotIndex();
   check(lastShotId == 26 && publishedShotCount == 0, "a new card does not reuse old numbers");
   card = kept;
+
+  printf("\na shot by pump strokes\n");
+  activeRecipe.pump = PUMP_STROKES;
+  pulseBar = 1.0f;
+  pull(1.0f); run(20); drop(); run(8);
+  pulseBar = 0.0f;
+  activeRecipe.pump = PUMP_DIMMED;
+  check(value(27, "mains") == "200.0,100.0", "edges and crossings per second: " + value(27, "mains"));
+  s = lines(file(27), "s,");
+  unsigned strokes = 0;
+  check(sscanf(s[50].c_str(), "%f,%f,%f,%f,%u", &t, &target, &bar, &grams, &strokes) == 5 && fabsf(strokes - t * 25) < 2,
+        "strokes since the lever went up, in the fifth column: " + s[50]);
+  check(fabsf(bar - 8.9f) < 0.02f, "8.4 bar with a 1 bar pulse in every other pass reads as the average: " + s[50]);
+
+  printf("\na shot in phases\n");
+  activeRecipe.pump = PUMP_STROKES;
+  brewPhaseCount = 2;
+  pumpedMl = 0.0f;
+  headerWrites = 0;
+  pulseBar = 1.0f;       // on top of 8.4: a single reading would cut 2 g early
+  pull(2.0f); run(20);
+  check(headerWrites == 0, "the header is left to the phases while the lever is up");
+  drop(); run(8);
+  pulseBar = 0.0f;
+  brewPhaseCount = 0;
+  activeRecipe.pump = PUMP_DIMMED;
+  check(headerWrites == 1, "and shows the recipe again after it");
+  check(about(value(28, "stop_g"), 35.0f, 0.05f), "the cut-off goes by the average pressure, 6.2 bar here: " + value(28, "stop_g"));
+  auto phases = lines(file(28), "p,");
+  check(phases.size() == 2 && phases[0] == "0.0,Fill,lever,0.00,0.00,0.0", "the first phase, as the lever went up: " + phases[0]);
+  check(phases.size() == 2 && phases[1].rfind("5.0,Extraction,flow,6.20,2.05,2", 0) == 0, "the second, and what ended the first: " + phases[1]);
+  check(about(value(28, "pumped"), 87.5f, 0.5f), "water pumped until the cut-off: " + value(28, "pumped"));
+  s = lines(file(28), "s,");
+  sscanf(s[10].c_str(), "%f,%f", &t, &target);
+  check(target == 0.0f, "no target in a phase without a pressure: " + s[10]);
+  sscanf(s[40].c_str(), "%f,%f", &t, &target);
+  check(target == 6.2f, "otherwise what the phase asks for: " + s[40]);
+  check(value(27, "pumped") == "-" && lines(file(27), "p,").empty(), "no phases in the record of the shot before");
 
   printf("\nleaving the shot alone\n");
   check(sampleReads == 0, "recording never read the pressure sensor");

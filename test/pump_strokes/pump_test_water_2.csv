@@ -1,0 +1,10 @@
+# marax recipe v1
+name,Pump test water 2
+pump,percent
+point,0.0,10.0,ramp
+point,10.0,2.5,jump
+point,24.0,5.0,jump
+point,38.0,2.5,jump
+point,52.0,5.0,jump
+point,66.0,10.0,jump
+point,74.0,0.0,jump
