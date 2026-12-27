@@ -1,0 +1,72 @@
+# Home Assistant automation: the motorised Eureka grinder follows the recipe
+# selected on the Mara X. Needs the grinder from grinder/ in this repository;
+# see doc/grinder/grinder.md.
+#
+# Paste into Settings -> Automations & scenes -> Create automation -> Create new
+# -> (three-dot menu) Edit in YAML, replacing everything there, then Save.
+#
+# How it works
+# - Triggers when select.mara_x_recipe changes to a recipe: a home tile on the
+#   machine, "Use" on the recipe card, or the Recipe select. It ignores the
+#   machine coming back online (unavailable -> recipe) and "(none)".
+# - Reads that recipe's file from the retained MQTT topic marax/recipe/body/<name>
+#   and takes its `grind,` line.
+# - The grind must be a plain dial number (10, 5.5, or 5,5). It is rounded to the
+#   grinder's 0.5 step and sent to number.grinder_grind_setting. Anything else
+#   (e.g. "14 clicks") leaves the grinder unchanged and logs a warning.
+# - The grinder firmware applies it the next time the grinder runs, as long as
+#   "Only adjust while running" is on.
+#
+# Triggering on the select rather than on marax/recipe/active is deliberate: the
+# espresso firmware republishes marax/recipe/active on every tile change, save,
+# mode switch and reconnect, which would keep resetting the grinder.
+
+alias: Grinder follows Mara X recipe
+description: >-
+  When a recipe is selected on the Mara X (home tile, recipe card or Recipe
+  select), set the Eureka grinder's Grind setting to the recipe's grind value.
+  The grinder applies it the next time it runs.
+mode: restart
+triggers:
+  - trigger: state
+    entity_id: select.mara_x_recipe
+    not_from:
+      - unavailable
+      - unknown
+    not_to:
+      - unavailable
+      - unknown
+      - "(none)"
+conditions: []
+actions:
+  - variables:
+      recipe: "{{ trigger.to_state.state }}"
+  - wait_for_trigger:
+      - trigger: mqtt
+        topic: "marax/recipe/body/{{ recipe }}"
+    timeout: 5
+    continue_on_timeout: false
+  - variables:
+      grind_raw: >-
+        {{ wait.trigger.payload | regex_findall('(?m)^grind,(.*)$') | first | default('') | trim }}
+  - variables:
+      grind: >-
+        {% set g = grind_raw | string | replace(',', '.') %}
+        {{ ((g | float) * 2) | round(0) / 2 if g is match('^[0-9]+([.][0-9]+)?$') else none }}
+  - if:
+      - condition: template
+        value_template: "{{ grind is number and 0 <= grind <= 100 }}"
+    then:
+      - action: number.set_value
+        target:
+          entity_id: number.grinder_grind_setting
+        data:
+          value: "{{ grind }}"
+    else:
+      - action: system_log.write
+        data:
+          level: warning
+          logger: grinder_recipe
+          message: >-
+            Recipe {{ recipe }} has grind '{{ grind_raw }}', which is not a dial
+            number from 0 to 100; grinder left unchanged
