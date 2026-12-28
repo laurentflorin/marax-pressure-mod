@@ -12,6 +12,8 @@
 #include <vector>
 
 using std::isnan;
+using std::max;
+template <typename T> T constrain(T v, T lo, T hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 class String
 {
@@ -47,25 +49,25 @@ static bool readRawBrewSwitchOn() { return leverUp; }
 static int pressureReads = 0;
 static float puckPressure = 0.0f;
 static float getPressure();  // in the test, it sets the sketch's lastPressureBar
-static int pumpBrightness = 255;
-static void setPumpBrightness(int b) { pumpBrightness = b; }
-static void setPressure(float bar) { getPressure(); pumpBrightness = bar > 0 ? 128 : 0; }
-static void resetStrokeControl() {}
-static void drivePumpByStrokes(float bar) { setPressure(bar); }
+static int pumpShare = 255;
+static void setPump(bool on) { pumpShare = on ? 255 : 0; }
 // The phases themselves are tried out in test/pump_strokes.
 static int brewPhaseCount = 0;
 static struct { float bar; } phaseRun;
 static float strokeBar = 0.0f, pumpFlow = 0.0f, pumpedMl = 0.0f;
+static void resetStrokeControl() { strokeBar = pumpFlow = 0.0f; }
+static void drivePumpByStrokes(float bar) { strokeBar = getPressure(); pumpShare = bar > 0 ? 128 : 0; }
 static void startPhases();
 static void runPhases();
 static int headerWrites = 0;
-static void updateBrewHeader() { headerWrites++; }
+static std::string header = "Ethiopia Guji";
+static void updateBrewHeader() { headerWrites++; header = "Ethiopia Guji"; }
 
 // ── SD card ───────────────────────────────────────────────────────────────
 static std::map<std::string, std::string> card;
 static long cardRoom = -1;           // bytes left before writes fail, -1 for plenty
 static int touchedWhileLeverUp = 0;  // card or network use that could hold up a shot
-static void touch() { if (leverUp && pumpBrightness > 0) touchedWhileLeverUp++; }
+static void touch() { if (leverUp && pumpShare > 0) touchedWhileLeverUp++; }
 
 #define FILE_WRITE "w"
 #define FILE_APPEND "a"
@@ -174,7 +176,7 @@ static bool cleaningModeActive = false, cleaningRunActive = false, brewPreviewNe
 static int cleaningShots = 0, cleaningShotsWater = 0, shotCount = 0, brewTemp = 93, steamTemp = 124;
 static uint32_t zeroCrossCount = 0, lastZeroCrossCountDebug = 0;
 static uint32_t pumpStrokes = 0, mainsCrossings = 0;
-static unsigned long lastDimmerDebugMs = 0;
+static unsigned long lastPumpDebugMs = 0;
 static uint32_t testClock = 0;
 static uint32_t clockSeconds() { return testClock ? testClock + millis() / 1000 : 0; }
 
@@ -187,8 +189,11 @@ static bool recipeModeEnabled = true;
 static float activeTargetWeight();
 static bool recipeInCharge() { return recipeModeEnabled; }
 static void saveRememberedShotTime() {}
-static void resumeIdleBoilerFill() { pumpBrightness = 255; }
-static void sendNextionCommand(const String &) {}
+static void resumeIdleBoilerFill() { pumpShare = 255; }
+static void sendNextionCommand(const String &command)
+{
+  if (command.s.rfind("profileMode.txt=\"", 0) == 0) header = command.s.substr(17, command.s.size() - 18);
+}
 static void writeRecipePanel() {}
 static void writeBrewButtonPicture(int) {}
 static void writeBrewTimerColour(uint32_t) {}

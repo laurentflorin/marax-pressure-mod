@@ -31,7 +31,7 @@ On the other side of the T Fitting the pressure sensor is mounted.
 
 ## Dimmer
 
-The dimmer is wired between the Gicar and the Pump. I use some hot glue to make sure the dupont headers do not disconnect from the dimmer module.
+The dimmer is wired between the Gicar and the Pump. It only switches the pump: whole strokes are let through or left out, none are trimmed. I use some hot glue to make sure the dupont headers do not disconnect from the dimmer module.
 
 ![Dimmer](/assets/dimmer.jpg)
 
@@ -45,7 +45,7 @@ held for 400 ms, on a filter that has had a second to settle after being seeded.
 Even then the cut is released after 45 s if the pressure no longer backs it up.
 
 If the boiler ever fails to fill on start-up, the serial log says so directly —
-look for a `[FILL]` line next to the `[DIMMER] 255 → 0` that cut the pump.
+look for a `[FILL]` line next to the `[PUMP] 255 → 0` that cut the pump.
 
 ## Brew Switch and Relay
 

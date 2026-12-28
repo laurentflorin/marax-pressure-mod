@@ -207,6 +207,44 @@ int main()
   pour(28.0f, 1.3f);
   checkKept(28.0f, 36.0f, "the next lever-up starts clean");
 
+  printf("\nthe flow the weight stop goes by\n");
+  char text[160];
+  for (float gps : {0.6f, 1.5f, 2.3f, 3.0f})
+    for (unsigned long every : {100UL, 137UL, 200UL})
+    {
+      leverUp(0.0f);
+      pour(20.0f, gps, every);
+      // The scale shows whole 0.1 g.
+      float exact = weight;
+      for (int i = 1; i <= 25; i++) reading(every, roundf((exact + gps * every * i / 1000.0f) * 10.0f) / 10.0f);
+      snprintf(text, sizeof text, "%.1f g/s, a reading every %lu ms: %.2f, so %.1f g to come", gps, every, cupFlow, weightRunOn(6.0f));
+      check(fabsf(cupFlow - gps) < 0.08f && fabsf(weightRunOn(6.0f) - 2.3f * gps) < 0.2f, text);
+    }
+
+  leverUp(0.0f);
+  pour(1.2f, 2.0f);
+  check(isnan(cupFlow) && weightRunOn(6.0f) == weightStopOffset(6.0f), "too little to go by yet: judged by the pressure");
+  pour(1.0f, 2.0f);
+  check(fabsf(cupFlow - 2.0f) < 0.05f, "known after two seconds");
+  reading(100, weight + 6.0f);
+  check(isnan(cupFlow), "a bump is not flow");
+  pour(1.0f, 2.0f);
+  check(isnan(cupFlow), "...nor are the readings just after it enough");
+  pour(1.0f, 2.0f);
+  check(fabsf(cupFlow - 2.0f) < 0.05f, "...but two seconds later it is known again, without the bump");
+  pour(20.0f, 2.0f, 10);
+  check(cupReadingCount <= CUP_FLOW_MAX_READINGS, "a scale that sends too fast does not run over");
+  reading(3000, weight + 1.0f);
+  check(isnan(cupFlow), "a stream that stalled starts again");
+  leverUp(0.0f);
+  pour(10.0f, 0.0f);
+  check(cupFlow == 0.0f && weightRunOn(6.0f) > 0.0f && weightRunOn(6.0f) < 0.5f, "nothing flowing: a drop to come at most");
+  leverUp(0.0f);
+  pour(10.0f, 6.0f);
+  check(weightRunOn(6.0f) == 8.0f, "water running through: never more than 8 g");
+  leverUp(0.0f);
+  check(isnan(cupFlow), "the next lever-up starts clean");
+
   printf("\n%s\n", failures ? "FAILURES" : "all checks passed");
   return failures != 0;
 }

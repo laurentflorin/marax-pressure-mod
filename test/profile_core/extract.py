@@ -18,6 +18,8 @@ def grab(signature_re):
     sys.exit("unbalanced: " + signature_re)
 
 globals_block = src[src.index("#define MAX_PROFILE_POINTS"):src.index("// SD and display globals")]
+# The stop rule's seconds are part of a recipe's shot-time fingerprint.
+globals_block += re.search(r"^#define STOP_RUN_ON_S .*\n", src, re.M).group(0)
 # The recipe defines, struct and globals, up to the MQTT command queue.
 recipe_block = src[src.index("#define MAX_RECIPES"):src.index("// Kept here rather than up with the other MQTT globals")]
 

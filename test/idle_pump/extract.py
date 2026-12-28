@@ -66,12 +66,8 @@ static bool POWER_ON = false;
 static bool cleaningModeActive = false;
 static bool cleaningRunActive = false;
 static int steamTemp = 0;
-static uint8_t pumpBrightness = 255;
-static int setPumpBrightnessCalls = 0;
-static void setPumpBrightness(uint8_t b) {
-  if (b != pumpBrightness) setPumpBrightnessCalls++;
-  pumpBrightness = b;
-}
+static uint8_t pumpShare = 255;
+static void setPump(bool on) { pumpShare = on ? 255 : 0; }
 
 float boilerFullPressureBar = 1.0f;
 '''

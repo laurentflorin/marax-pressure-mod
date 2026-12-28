@@ -40,7 +40,6 @@ prelude = '''#include <algorithm>
 using std::min;
 using std::max;
 template <typename T> T constrain(T v, T lo, T hi) { return v < lo ? lo : (v > hi ? hi : v); }
-static long map(long x, long a, long b, long c, long d) { return (x - a) * (d - c) / (b - a) + c; }
 
 static uint64_t simUs = 0;
 static unsigned long millis() { return (unsigned long)(simUs / 1000); }
@@ -51,16 +50,10 @@ static void digitalWrite(int, int level) { if (level) gate(); }
 static int adc = 0;
 static int analogRead(int) { return adc; }
 
-struct hw_timer_t {};
 struct portMUX_TYPE {};
 #define portMUX_INITIALIZER_UNLOCKED {}
 #define portENTER_CRITICAL(m)
 #define portEXIT_CRITICAL(m)
-#define portENTER_CRITICAL_ISR(m)
-#define portEXIT_CRITICAL_ISR(m)
-static uint64_t timerDueUs = 0;           // when the one-shot timer fires, 0 for never
-static void timerRestart(hw_timer_t *) {}
-static void timerAlarm(hw_timer_t *, uint64_t us, bool, int) { timerDueUs = simUs + us; }
 struct SerialStub { template <typename... T> void print(T...) {} template <typename... T> void println(T...) {} };
 static SerialStub Serial;
 struct { uint8_t pump; } activeRecipe;
@@ -76,11 +69,11 @@ static void shotRecordPhase(const char *name, const char *endedBy);   // in the 
 '''
 
 out = prelude
-for name in "PUMP_PIN PRESSURE_SENSOR_PIN PUMP_DIMMED PUMP_STROKES PUMP_PERCENT PROFILE_MAX_BAR PROFILE_MAX_SECONDS".split():
+for name in "PUMP_PIN PRESSURE_SENSOR_PIN PUMP_STROKES PUMP_PERCENT PROFILE_MAX_BAR PROFILE_MAX_SECONDS".split():
     out += define(name)
 out += span("const float alpha", "float sensorVal") + "float voltage, lastPressureBar, recordPressureSum;\nuint32_t recordPressureReadings;\n"
-out += span("volatile uint8_t  pumpBrightness", "portMUX_TYPE acTimerMux")
-for name in "trackMainsCycle zeroCrossISR triacTriggerISR setPumpBrightness setPumpStrokes getPressure setPressure".split():
+out += span("volatile uint8_t  pumpShare", "portMUX_TYPE pumpMux")
+for name in "trackMainsCycle zeroCrossISR setPump setPumpStrokes getPressure".split():
     out += grab(name)
 out += span("#define STROKE_CONTROL_INTERVAL_MS", "unsigned long lastStrokeControlMs")
 out += span("#define STROKE_ML_AT_0_BAR", "uint32_t strokesCounted")

@@ -9,7 +9,7 @@ static void strokesWith(const char *what, Mains m, bool exact)
 {
   printf("\n%s\n", what);
   mains = m;
-  setPumpBrightness(0);
+  setPump(false);
   runFor(1);
   for (int share : {255, 191, 128, 64, 26})
   {
@@ -43,17 +43,13 @@ int main()
 
   printf("\ngetting out of it\n");
   setPumpStrokes(128); runFor(1);
-  setPumpBrightness(0); runFor(0.02);
+  setPump(false); runFor(0.02);
   n = runFor(5);
   check(n.halves == 0 && n.counted == 0, "off is off");
   setPumpStrokes(128); runFor(1);
-  setPumpBrightness(255); runFor(0.02);
+  setPump(true); runFor(0.02);
   n = runFor(5);
   check(labs(n.halves - 500) <= 1 && n.counted == 0, "full power is every half-wave again, and nothing is counted");
-  setPumpStrokes(128); runFor(1);
-  setPumpBrightness(128); runFor(0.02);
-  n = runFor(5);
-  check(labs(n.halves - 500) <= 1 && n.counted == 0, "dimming trims every half-wave again");
   setPumpStrokes(0); runFor(0.02);
   n = runFor(5);
   check(n.halves == 0, "a share of nothing is off too");

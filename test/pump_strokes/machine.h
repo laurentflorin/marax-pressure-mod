@@ -46,17 +46,15 @@ static void mainsUntil(uint64_t untilUs)
     bool missed = mains.missEvery && half % mains.missEvery == mains.missEvery - 1;
     uint64_t cross = (uint64_t)nextCrossing;
     uint64_t next = cross;
-    enum { CROSS, EARLY, LATE, TIMER } what = CROSS;
+    enum { CROSS, EARLY, LATE } what = CROSS;
     if (mains.pulseUs && !earlyDone) { next = cross - mains.pulseUs; what = EARLY; }
     if (lateEdgeUs && lateEdgeUs < next) { next = lateEdgeUs; what = LATE; }
-    if (timerDueUs && timerDueUs < next) { next = timerDueUs; what = TIMER; }
     if (next > untilUs) break;
     simUs = next;
     switch (what)
     {
       case EARLY: earlyDone = true; if (!missed) zeroCrossISR(); break;
       case LATE: lateEdgeUs = 0; zeroCrossISR(); break;
-      case TIMER: timerDueUs = 0; triacTriggerISR(); break;
       case CROSS:
         half++; halfStartUs = simUs; conducting = false; earlyDone = false;
         nextCrossing += mains.halfUs;
