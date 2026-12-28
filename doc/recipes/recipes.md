@@ -151,7 +151,7 @@ point,30.0,6.0,ramp
 | `temp` | `0`, `I` or `II` (`1` and `2` work too) |
 | `point` | `point,<seconds>,<bar>[,ramp|jump]` — see below. At least two |
 | `phase` | What the pump does until something is measured, see [Phases](#phases). Left out: the shot follows the points |
-| `pump` | How the pump is driven, see [Pump strokes](#pump-strokes). Left out: dimmed, as always |
+| `pump` | Only for measuring, see [Pump strokes](#pump-strokes). Not needed to brew |
 
 `name` and `grind` run to the end of the line, commas included. Double quotes
 and backslashes are replaced by `'` and `/`, because they would break the
@@ -163,23 +163,25 @@ of the list entirely, so it can never end up on a home tile.
 
 ### Pump strokes
 
-**Being tried out.** The pump makes one stroke per mains cycle, 50 a second.
-Normally the dimmer trims every one of them. With a `pump` line the controller
-lets whole strokes through or leaves them out, and counts them. That makes it
-possible to work out the flow without a flow meter.
+The pump makes one stroke per mains cycle, 50 a second. The controller holds the
+pressure by letting whole strokes through or leaving them out, and counts them.
+That makes it possible to work out the flow without a flow meter. Every recipe,
+with a curve or with [phases](#phases), brews this way.
 
 | Line | Pump |
 | --- | --- |
-| `pump,strokes` | The curve is pressure, as usual, held by leaving strokes out |
+| none | The curve is pressure, held by leaving strokes out |
 | `pump,percent` | For measuring only. The curve is a share of all strokes: 10 is every stroke, 5 every second one, 0 off. The pressure is not controlled, but above 9 bar the pump stops |
 
 The weight cut-off, the remembered time and the lever work as usual. The [shot
 record](shots.md) gets the stroke count. Add the line by hand; the recipe card
-keeps it. An unknown word means dimmed.
+keeps it. Any other word, such as the `pump,strokes` of older files, changes
+nothing.
 
-`setPressure()` stays on its own offset for dimmed recipes. With `pump,strokes`
-the pressure settles on the curve itself, so the same recipe presses a little
-harder.
+Earlier firmware trimmed every stroke with the dimmer instead and stayed
+0.5-0.9 bar below the curve late in most shots. The pressure now settles on the curve
+itself, so a recipe from that time presses a little harder. Shot times
+remembered from then are not used.
 
 #### Water per stroke
 
@@ -223,7 +225,6 @@ time. **The last phase goes on until the shot ends**, whatever its time says.
   [remembered time](#without-the-scale) does.
 - The `point` lines are still needed. They are the preview on the brew page, and
   what firmware without phases brews. Changing them does not change the phases.
-- Phases always run by [pump strokes](#pump-strokes). The `pump` line can be left out.
 - A phase line that is not understood rejects the whole recipe, unlike other lines.
 - The brew page's header shows the phase while the lever is up.
 - The [recipe card](../homeassistant/homeassistant.md#the-recipe-card) edits all of

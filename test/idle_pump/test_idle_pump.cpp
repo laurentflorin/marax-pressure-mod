@@ -49,8 +49,7 @@ static void idleMachine(int steam = 25)
   cleaningModeActive = false;
   cleaningRunActive = false;
   steamTemp = steam;
-  pumpBrightness = 255;
-  setPumpBrightnessCalls = 0;
+  pumpShare = 255;
   resumeIdleBoilerFill();
   pressureFilterPrimedAtMs = 0;  // settle window long past
 }
@@ -68,20 +67,20 @@ int main()
   idleMachine();
   testPressureBar = 0.7f;  // residual line pressure — over the old 0.5 bar cut-off
   run(5000);
-  check(pumpBrightness == 255, "0.7 bar of residual pressure leaves the pump running");
+  check(pumpShare == 255, "0.7 bar of residual pressure leaves the pump running");
   check(!boilerFullLatch, "...and does not latch");
 
   idleMachine();
   testPressureBar = 0.9f;  // thermal expansion as the HX heats
   run(60000);
-  check(pumpBrightness == 255, "a minute at 0.9 bar still leaves the pump running");
+  check(pumpShare == 255, "a minute at 0.9 bar still leaves the pump running");
 
   idleMachine();
   testPressureBar = 3.0f;  // one noisy sample
   updateIdlePumpControl();
   testPressureBar = 0.2f;
   run(2000);
-  check(pumpBrightness == 255, "a single spike above the cut-off is debounced away");
+  check(pumpShare == 255, "a single spike above the cut-off is debounced away");
   check(!boilerFullLatch, "...and does not latch");
 
   printf("\nreal over-pressure still cuts the pump\n");
@@ -90,43 +89,43 @@ int main()
   testPressureBar = 2.0f;
   run(1500);
   check(boilerFullLatch, "2 bar held for 1.5s latches");
-  check(pumpBrightness == 0, "...and cuts the pump");
+  check(pumpShare == 0, "...and cuts the pump");
 
   idleMachine();
   testPressureBar = 2.0f;
   run(300);
-  check(pumpBrightness == 255, "...but 300ms of it is not enough to cut");
+  check(pumpShare == 255, "...but 300ms of it is not enough to cut");
 
   idleMachine(120);  // steam hot
   testPressureBar = 3.0f;
   run(10000);
   check(boilerFullPressureBar == BOILER_FULL_BAR_HOT, "a hot machine uses the hot cut-off");
-  check(pumpBrightness == 255, "...so 3 bar of boiler pressure does not cut the pump");
+  check(pumpShare == 255, "...so 3 bar of boiler pressure does not cut the pump");
 
   printf("\na latch the pressure stops backing up is released\n");
 
   idleMachine();
   testPressureBar = 2.0f;
   run(1500);
-  check(pumpBrightness == 0, "latched on real pressure");
+  check(pumpShare == 0, "latched on real pressure");
   testPressureBar = 0.0f;
   run(10000, 500);
-  check(pumpBrightness == 0, "...still held 10s later, so a refill cycle is not disturbed");
+  check(pumpShare == 0, "...still held 10s later, so a refill cycle is not disturbed");
   run(110000, 500);
   check(!boilerFullLatch, "...but released within two minutes");
-  check(pumpBrightness == 255, "...handing the pump back to the GiCar");
+  check(pumpShare == 255, "...handing the pump back to the GiCar");
 
   idleMachine();
   testPressureBar = 2.0f;
   run(300000, 500);  // five minutes of genuine boiler pressure
-  check(pumpBrightness == 0, "a latch pressure keeps justifying never times out");
+  check(pumpShare == 0, "a latch pressure keeps justifying never times out");
 
   idleMachine();
   testPressureBar = 2.0f;
   run(1500);
-  check(pumpBrightness == 0, "latched before a brew");
+  check(pumpShare == 0, "latched before a brew");
   resumeIdleBoilerFill();  // what the brew→idle edge does
-  check(!boilerFullLatch && pumpBrightness == 255, "the end of a brew releases it at once");
+  check(!boilerFullLatch && pumpShare == 255, "the end of a brew releases it at once");
 
   printf("\nthe filter's seed sample cannot latch anything\n");
 
@@ -134,10 +133,10 @@ int main()
   primePressureFilter();   // what the POWER_ON edge does
   testPressureBar = 4.0f;  // seeded from a bad sample
   run(500);
-  check(pumpBrightness == 255, "no latch while the filter is still converging");
+  check(pumpShare == 255, "no latch while the filter is still converging");
   check(!boilerFullLatch, "...and no latch state left behind");
   run(3000);
-  check(pumpBrightness == 0, "...but a reading that persists past the window still cuts");
+  check(pumpShare == 0, "...but a reading that persists past the window still cuts");
 
   printf("\nthe dimmer stays open when the cut-off must not apply\n");
 
@@ -145,19 +144,19 @@ int main()
   POWER_ON = false;
   testPressureBar = 8.0f;
   run(5000);
-  check(pumpBrightness == 255, "a machine that is not reporting keeps the dimmer open");
+  check(pumpShare == 255, "a machine that is not reporting leaves the pump on");
 
   idleMachine();
   cleaningModeActive = true;
   testPressureBar = 8.0f;
   run(5000);
-  check(pumpBrightness == 255, "backflush pressure does not fight the cleaning cycle");
+  check(pumpShare == 255, "backflush pressure does not fight the cleaning cycle");
 
   idleMachine();
   testPressureBar = 8.0f;
   brewActive = true;
   run(5000);
-  check(pumpBrightness == 255, "a brew leaves the dimmer to pressureProfile()");
+  check(pumpShare == 255, "a brew leaves the pump to pressureProfile()");
 
   printf("\n%s\n\n", failures ? "FAILURES" : "all checks passed");
   return failures ? 1 : 0;

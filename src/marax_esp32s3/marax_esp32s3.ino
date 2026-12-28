@@ -67,7 +67,7 @@
 //   GPIO3   ← Pressure sensor output (ADC1_CH2)
 //              IMPORTANT: Must use ADC1 (GPIO1–10). ADC2 (GPIO11–20)
 //              cannot be used for analog reads when WiFi is active!
-//   GPIO4   ← AC mains zero-cross detection (sync for dimmable_light)
+//   GPIO4   ← AC mains zero-cross detection (counts the pump strokes)
 //   GPIO5   → Pump TRIAC gate (via optocoupler)
 //   GPIO6   ← Brew lever switch input
 //   GPIO7   → GiCar brew relay output
@@ -452,10 +452,11 @@ Preferences preferences;
 #define RECIPE_DOSE_MAX_G 40.0f
 #define RECIPE_YIELD_MAX_G 150.0f
 #define RECIPE_TEMP_UNSET -1
-// How a recipe drives the pump, its `pump` key. Without one the dimmer trims
-// every half-wave, as it always has. See "Pump strokes" further down.
-#define PUMP_DIMMED  0
-#define PUMP_STROKES 1  // pump,strokes — the curve is bar, held by skipping strokes
+// How a recipe drives the pump: always by whole strokes, see "Pump strokes"
+// further down. Its `pump` key is only needed for measuring. The numbers go into
+// recipeShotFingerprint(). 0 was the dimmed pump of earlier firmware: a shot
+// time remembered from it does not fit a pump that holds the curve.
+#define PUMP_STROKES 1  // the curve is bar, held by skipping strokes
 #define PUMP_PERCENT 2  // pump,percent — for measuring: 10 on the curve is every stroke, 5 every other
 #define RECIPE_HOME_SLOTS 3
 // Which recipe sits on which home-screen tile. Kept apart from the recipes
@@ -478,7 +479,7 @@ struct RecipeInfo
   float dose;                        // grams in, 0 when not given
   float yield;                       // grams out, 0 when not given
   int temp;                          // 0, 1, 2 for the 0 / I / II switch, or RECIPE_TEMP_UNSET
-  uint8_t pump;                      // PUMP_DIMMED unless the recipe says otherwise
+  uint8_t pump;                      // PUMP_STROKES unless the recipe says otherwise
 };
 
 // Every valid recipe on the card, as of the last scanRecipes().
@@ -669,7 +670,7 @@ struct ShotSample
   uint16_t targetCbar;    // hundredths of a bar, 0 once the pump is off
   uint16_t pressureCbar;
   float grams;            // NAN without the scale
-  uint16_t strokes;       // since the lever went up; written for pump,strokes and pump,percent
+  uint16_t strokes;       // since the lever went up
 };
 
 // A phase as it began.
@@ -723,7 +724,7 @@ ShotRecord *currentShot = NULL;
 unsigned long lastShotSampleMs = 0;
 // What getPressure() last returned.
 float lastPressureBar = 0.0f;
-// Everything it returned since the last sample, for shots by pump strokes.
+// Everything it returned since the last sample.
 float recordPressureSum = 0.0f;
 uint32_t recordPressureReadings = 0;
 
@@ -754,28 +755,16 @@ float filteredVal = 2048.0; // midpoint of 12-bit ADC (0–4095)
 float sensorVal;
 
 // nunununununununununununununununununununununununununununununun
-// nunununununununununununu AC Dimming (Zero-Cross Phase Control)
+// nunununununununununununu Pump switching (zero-cross)
 // nunununununununununununununununununununununununununununununun
 //
-// NOTE: No dedicated AC dimmer library is used here because the available
-// libraries (RBDdimmer, dimmable-light-arduino) conflict with ESP32-S3's
-// hardware timer API changes in Arduino core v3.x.  The hand-rolled
-// zero-cross + one-shot timer approach below is equivalent and confirmed
-// to compile on ESP32-S3 core 3.x.
+// The dimmer module between the GiCar and the pump is used as a switch, never to
+// trim a half-wave: zeroCrossISR runs at every zero crossing of the mains (100 a
+// second at 50 Hz) and either pulses the TRIAC gate there, which lets the whole
+// half-wave through, or leaves it. The pump is off, on, or gets a share of whole
+// strokes, see "Pump strokes" below.
 //
-// How it works:
-//   1. zeroCrossISR fires on every AC zero-crossing (100 times/sec at 50 Hz).
-//   2. It starts a one-shot hardware timer whose period is calculated from
-//      pumpBrightness: high brightness → short delay → TRIAC fires early in
-//      the half-cycle → more power delivered.
-//   3. triacTriggerISR fires when the timer expires and pulses the TRIAC gate.
-//
-// Brightness mapping (pumpBrightness 0–255):
-//   0   → pump OFF  (ISR returns immediately, no TRIAC trigger)
-//   255 → FULL power (TRIAC triggered immediately at zero-cross)
-//   1–254 → delay = map(brightness, 0, 255, 10000µs, 100µs)
-//            i.e. brightness=128 → ~5050µs delay → ~50% power
-//
+// ── When the idle pump control takes the boiler for full ──
 // The cold threshold used to be 0.5 bar, which is not enough to tell "boiler
 // full" apart from ordinary brew-line pressure: residual pressure left over
 // from the last shot and the thermal expansion of a heating HX both clear
@@ -806,8 +795,8 @@ const unsigned long PRESSURE_SETTLE_MS = 1000;
 // thresholds above: hot once steam is over 80°C, cold otherwise.
 float boilerFullPressureBar = BOILER_FULL_BAR_COLD;
 
-// Dimmer debug counters (global so brewDetect can seed them at brew start)
-unsigned long lastDimmerDebugMs = 0;
+// Pump debug counters (global so brewDetect can seed them at brew start)
+unsigned long lastPumpDebugMs = 0;
 uint32_t lastZeroCrossCountDebug = 0;
 // Latch: once pressure cuts the pump in idle, stay off until the next brew
 // ends or BOILER_FULL_LATCH_TIMEOUT_MS elapses without pressure to back it up
@@ -823,16 +812,15 @@ unsigned long pressureFilterPrimedAtMs = 0;
 // the pressure-dependent offset, or without the scale the remembered time ran
 // out — keep the pump off until the brew ends (lever released)
 bool shotCutOff = false;
-volatile uint8_t  pumpBrightness = 255;  // 0-255, 255 = full power (no dimming)
+volatile uint8_t  pumpShare = 255;       // 0 = off, 255 = full power, between only by strokes
 volatile uint32_t zeroCrossCount = 0;    // Incremented in ISR, read in debug
 
 // Pump strokes. The pump is a piston on a diode: it makes one stroke per mains
 // cycle, and at a given pressure every full stroke moves about the same amount
 // of water. Letting whole cycles through or not, instead of trimming each one,
 // makes the flow proportional to the share of cycles let through, and the
-// strokes can be counted. Used only while pumpByStrokes is true; pumpBrightness
-// is then that share, 0-255. Every other path goes through setPumpBrightness(),
-// which ends it.
+// strokes can be counted. Used only while pumpByStrokes is true; pumpShare is
+// then that share, 0-255. Every other path goes through setPump(), which ends it.
 //
 // The dimmer's signal may give one edge per zero crossing or two. Edges closer
 // than this belong to the same crossing.
@@ -844,8 +832,7 @@ volatile uint32_t mainsCrossings = 0;      // crossings seen, however many edges
 volatile uint32_t lastCrossingUs = 0;
 volatile uint32_t strokeRemainder = 0;     // spreads the strokes evenly
 
-hw_timer_t *acTimer = NULL;
-portMUX_TYPE acTimerMux = portMUX_INITIALIZER_UNLOCKED;
+portMUX_TYPE pumpMux = portMUX_INITIALIZER_UNLOCKED;
 
 // Water per stroke against pressure, from the coffee shots at 6-8 bar and the
 // water runs near 0 bar of 2026-12-27; in between it is a straight line. How it
@@ -896,7 +883,7 @@ void IRAM_ATTR trackMainsCycle() {
 
   strokeFiring = false;
   if (pumpByStrokes) {
-    uint32_t remainder = strokeRemainder + pumpBrightness;
+    uint32_t remainder = strokeRemainder + pumpShare;
     if (remainder >= 255) {
       remainder -= 255;
       strokeFiring = true;
@@ -910,79 +897,41 @@ void IRAM_ATTR zeroCrossISR() {
   zeroCrossCount++;  // Count every half-cycle (debug: expect 100/s at 50 Hz)
   trackMainsCycle();
 
-  // Zero-cross detected — start timer for TRIAC trigger delay
-  if (pumpBrightness == 0) {
-    return;  // Off, don't trigger
-  }
-
-  if (pumpByStrokes) {
-    if (strokeFiring) {
-      digitalWrite(PUMP_PIN, HIGH);
-      delayMicroseconds(100);  // the same pulse as full power below
-      digitalWrite(PUMP_PIN, LOW);
-    }
+  if (pumpShare == 0 || (pumpByStrokes && !strokeFiring)) {
     return;
   }
-  
-  if (pumpBrightness == 255) {
-    // Full power - trigger immediately with a pulse
-    digitalWrite(PUMP_PIN, HIGH);
-    delayMicroseconds(100);  // 100µs gate pulse — matches triacTriggerISR
-    digitalWrite(PUMP_PIN, LOW);
-    return;
-  }
-  
-  // Calculate delay: 0 = ~10ms (full), 255 = ~0μs (off for AC dimming logic)
-  // Switzerland: 50Hz AC mains → half-cycle = 10000μs
-  uint32_t delayUs = map(pumpBrightness, 0, 255, 10000, 100);
-  
-  portENTER_CRITICAL_ISR(&acTimerMux);
-  timerRestart(acTimer);
-  timerAlarm(acTimer, delayUs, false, 0);  // One-shot timer
-  portEXIT_CRITICAL_ISR(&acTimerMux);
-}
-
-void IRAM_ATTR triacTriggerISR() {
-  digitalWrite(PUMP_PIN, HIGH);  // Trigger TRIAC
-  delayMicroseconds(100);        // 100µs pulse — minimum for reliable MOC3021/BT136 triggering
+  digitalWrite(PUMP_PIN, HIGH);
+  delayMicroseconds(100);  // minimum for reliable MOC3021/BT136 triggering
   digitalWrite(PUMP_PIN, LOW);
 }
 
-void setPumpBrightness(uint8_t brightness) {
-  portENTER_CRITICAL(&acTimerMux);
-  uint8_t prev = pumpBrightness;
-  pumpBrightness = brightness;
+// The pump at full power or off.
+void setPump(bool on) {
+  uint8_t share = on ? 255 : 0;
+  portENTER_CRITICAL(&pumpMux);
+  uint8_t prev = pumpShare;
+  pumpShare = share;
   pumpByStrokes = false;
-  portEXIT_CRITICAL(&acTimerMux);
+  portEXIT_CRITICAL(&pumpMux);
 
-  // Log every change so we can trace what is sent to the dimmer
-  if (brightness != prev) {
-    uint32_t delayUs = 0;
-    if (brightness > 0 && brightness < 255)
-      delayUs = map(brightness, 0, 255, 10000, 100);
-
-    Serial.print("[DIMMER] ");
-    Serial.print(prev); Serial.print(" → "); Serial.print(brightness);
-    Serial.print("/255  (");
-    Serial.print(brightness * 100 / 255);
-    Serial.print("%)");
-    if (brightness == 0)        Serial.print("  → PUMP OFF (no TRIAC trigger)");
-    else if (brightness == 255) Serial.print("  → FULL POWER (immediate trigger)");
-    else { Serial.print("  → TRIAC delay "); Serial.print(delayUs); Serial.print("µs"); }
-    Serial.println();
+  // Log every change so we can trace what the pump was told
+  if (share != prev) {
+    Serial.print("[PUMP] ");
+    Serial.print(prev); Serial.print(" → "); Serial.print(share);
+    Serial.println(on ? "/255  → FULL POWER" : "/255  → OFF");
   }
 }
 
 // Lets `share` of 255 mains cycles through to the pump, whole ones only.
 void setPumpStrokes(uint8_t share) {
-  portENTER_CRITICAL(&acTimerMux);
+  portENTER_CRITICAL(&pumpMux);
   if (!pumpByStrokes) {
     pumpByStrokes = true;
     strokeFiring = false;
     strokeRemainder = 127;  // the first stroke after half the usual gap
   }
-  pumpBrightness = share;
-  portEXIT_CRITICAL(&acTimerMux);
+  pumpShare = share;
+  portEXIT_CRITICAL(&pumpMux);
 }
 
 void resumeIdleBoilerFill()
@@ -990,7 +939,7 @@ void resumeIdleBoilerFill()
   boilerFullLatch = false;
   boilerOverPressureSinceMs = 0;
   boilerFullLatchedAtMs = 0;
-  setPumpBrightness(255);
+  setPump(true);
 }
 
 void primePressureFilter()
@@ -1031,7 +980,7 @@ void setupOTA()
   ArduinoOTA
     .onStart([]() {
       // Safety: kill the pump before the device reboots into new firmware.
-      setPumpBrightness(0);
+      setPump(false);
       String type = (ArduinoOTA.getCommand() == U_FLASH) ? "sketch" : "filesystem";
       Serial.println("[OTA] Start updating " + type);
     })
@@ -1108,14 +1057,10 @@ void setup()
   analogReadResolution(12);
   primePressureFilter();
 
-  // AC Dimming: Zero-cross interrupt and TRIAC control
+  // Pump: zero-cross interrupt and TRIAC control
   pinMode(PUMP_PIN, OUTPUT);
   digitalWrite(PUMP_PIN, LOW);
   pinMode(AC_ZERO_CROSS_PIN, INPUT);
-  
-  // Timer for TRIAC trigger delay
-  acTimer = timerBegin(1000000);  // 1MHz (1μs resolution)
-  timerAttachInterrupt(acTimer, &triacTriggerISR);
   
   // Zero-cross interrupt — try CHANGE if RISING gives ~75 ZC/s instead of ~100
   attachInterrupt(digitalPinToInterrupt(AC_ZERO_CROSS_PIN), zeroCrossISR, CHANGE);
@@ -1345,7 +1290,7 @@ void loop()
   updateDisplay();
   updateMqtt();
   brewDetect();
-  updateIdlePumpControl();  // Cut dimmer when boiler is full, restore when empty
+  updateIdlePumpControl();  // Cut the pump when the boiler is full, restore it when empty
 
   liveData();
   pressureProfile();
@@ -1764,6 +1709,7 @@ static void resetRecipeScratch(const char *stem)
   strncpy(recipeScratch.stem, stem, sizeof(recipeScratch.stem) - 1);
   strncpy(recipeScratch.name, stem, sizeof(recipeScratch.name) - 1);
   recipeScratch.temp = RECIPE_TEMP_UNSET;
+  recipeScratch.pump = PUMP_STROKES;
 }
 
 // Copies a text value without its surrounding blanks, truncating rather than
@@ -1971,9 +1917,7 @@ static bool parseRecipeLine(char *line)
   {
     char pump[10];
     copyTrimmedValue(pump, sizeof(pump), value);
-    recipeScratch.pump = strcmp(pump, "strokes") == 0 ? PUMP_STROKES
-                       : strcmp(pump, "percent") == 0 ? PUMP_PERCENT
-                                                      : PUMP_DIMMED;
+    recipeScratch.pump = strcmp(pump, "percent") == 0 ? PUMP_PERCENT : PUMP_STROKES;
   }
   return true;
 }
@@ -2034,8 +1978,6 @@ static bool parseBodyLines(const char *body)
       Serial.println("[SD] recipe has phases and pump,percent");
       return false;
     }
-    // Phases need the flow, and only counted strokes give one.
-    recipeScratch.pump = PUMP_STROKES;
   }
   return true;
 }
@@ -2686,11 +2628,7 @@ uint32_t recipeShotFingerprint()
   fingerprint = fingerprint * 31u + (uint32_t)(activeRecipe.yield * 10.0f);
   fingerprint = fingerprint * 31u + (uint32_t)(activeRecipe.temp + 1);
   fingerprint = fingerprint * 31u + profileSegmentSignature();
-  // Only when they are set, so the times remembered for other recipes stay valid.
-  if (activeRecipe.pump != PUMP_DIMMED)
-  {
-    fingerprint = fingerprint * 31u + activeRecipe.pump;
-  }
+  fingerprint = fingerprint * 31u + activeRecipe.pump;
   for (int i = 0; i < brewPhaseCount; i++)
   {
     const BrewPhase &phase = brewPhases[i];
@@ -3061,7 +2999,7 @@ void shotRecordSample()
                                           : profileTargetPressureAt(sample.ms / 1000.0f);
   sample.targetCbar = (uint16_t)(target * 100.0f + 0.5f);
   float bar = lastPressureBar;
-  if (currentShot->pump != PUMP_DIMMED && recordPressureReadings > 0)
+  if (recordPressureReadings > 0)
   {
     // 200 ms is ten mains cycles, so single readings all fall on the same
     // moment of a stroke: with the pulse or without it, never the average.
@@ -3221,11 +3159,8 @@ static bool writeShotRecord(const char *path, uint32_t id, const ShotRecord &rec
   snprintf(line, sizeof(line), "brew_c,%d\nsteam_c,%d\n%s", record.brewC, record.steamC,
            record.truncated ? "truncated,1\n" : "");
   put(line);
-  if (record.pump != PUMP_DIMMED)
-  {
-    snprintf(line, sizeof(line), "mains,%.1f,%.1f\n", record.edgesPerS, record.crossingsPerS);
-    put(line);
-  }
+  snprintf(line, sizeof(line), "mains,%.1f,%.1f\n", record.edgesPerS, record.crossingsPerS);
+  put(line);
   if (record.pumpedMl > 0.0f)
   {
     snprintf(line, sizeof(line), "pumped,%.1f\n", record.pumpedMl);
@@ -3262,11 +3197,7 @@ static bool writeShotRecord(const char *path, uint32_t id, const ShotRecord &rec
     {
       n += snprintf(line + n, sizeof(line) - n, "%.2f", sample.grams);
     }
-    if (record.pump != PUMP_DIMMED)
-    {
-      n += snprintf(line + n, sizeof(line) - n, ",%u", (unsigned)sample.strokes);
-    }
-    snprintf(line + n, sizeof(line) - n, "\n");
+    snprintf(line + n, sizeof(line) - n, ",%u\n", (unsigned)sample.strokes);
     put(line);
   }
   f.close();
@@ -4304,30 +4235,24 @@ void liveData()
       }
     }
 
-    // Periodic dimmer diagnostics (every 1 second during brew)
-    // lastDimmerDebugMs and lastZeroCrossCountDebug are globals seeded in
+    // Periodic pump diagnostics (every 1 second during brew)
+    // lastPumpDebugMs and lastZeroCrossCountDebug are globals seeded in
     // brewDetect() at brew start, so the very first reading is always accurate.
-    if (nowMs - lastDimmerDebugMs >= 1000)
+    if (nowMs - lastPumpDebugMs >= 1000)
     {
       uint32_t snapshot = zeroCrossCount;  // single read, ISR-safe for uint32
       uint32_t crossingsPerSec = snapshot - lastZeroCrossCountDebug;
       lastZeroCrossCountDebug = snapshot;
-      unsigned long windowMs = nowMs - lastDimmerDebugMs;  // actual elapsed time
-      lastDimmerDebugMs = nowMs;
+      unsigned long windowMs = nowMs - lastPumpDebugMs;  // actual elapsed time
+      lastPumpDebugMs = nowMs;
 
-      uint8_t brt = pumpBrightness;  // snapshot volatile
-      uint32_t delayUs = 0;
-      if (brt > 0 && brt < 255)
-        delayUs = map(brt, 0, 255, 10000, 100);
+      uint8_t share = pumpShare;  // snapshot volatile
 
       // Normalise: scale to per-second if the window was stretched by Nextion I/O
       uint32_t zcPerSec = (windowMs > 0) ? (crossingsPerSec * 1000UL / windowMs) : crossingsPerSec;
 
-      Serial.print("[DIMMER] brightness="); Serial.print(brt);
-      Serial.print("/255 ("); Serial.print(brt * 100 / 255); Serial.print("%)");
-      if (brt == 0)        Serial.print("  PUMP OFF");
-      else if (brt == 255) Serial.print("  FULL POWER");
-      else { Serial.print("  delay="); Serial.print(delayUs); Serial.print("µs"); }
+      Serial.print("[PUMP] share="); Serial.print(share);
+      Serial.print("/255 ("); Serial.print(share * 100 / 255); Serial.print("%)");
       Serial.print("  ZC/s="); Serial.print(zcPerSec);
       Serial.print(" (window="); Serial.print(windowMs); Serial.print("ms)");
       if (zcPerSec < 80 || zcPerSec > 120)
@@ -4584,17 +4509,17 @@ void updateIdlePumpControl()
   if (!POWER_ON)
   {
     boilerOverPressureSinceMs = 0;
-    if (pumpBrightness != 255) setPumpBrightness(255);
+    if (pumpShare != 255) setPump(true);
     return;
   }
 
   // During cleaning/backflush the GiCar drives the pump on each lever press.
-  // Keep the dimmer fully open so backflush pressure can build — the idle
+  // Keep the pump at full power so backflush pressure can build — the idle
   // "boiler full" cut-off below must not fight it.
   if (cleaningModeActive || cleaningRunActive)
   {
     boilerOverPressureSinceMs = 0;
-    if (pumpBrightness != 255) setPumpBrightness(255);
+    if (pumpShare != 255) setPump(true);
     return;
   }
 
@@ -4621,7 +4546,7 @@ void updateIdlePumpControl()
   {
     getPressure();
     boilerOverPressureSinceMs = 0;
-    if (!boilerFullLatch && pumpBrightness != 255) setPumpBrightness(255);
+    if (!boilerFullLatch && pumpShare != 255) setPump(true);
     return;
   }
 
@@ -4647,7 +4572,7 @@ void updateIdlePumpControl()
       // Pressure still justifies the latch, so restart the re-arm timeout
       boilerFullLatch = true;
       boilerFullLatchedAtMs = now;
-      if (pumpBrightness != 0) setPumpBrightness(0);
+      if (pumpShare != 0) setPump(false);
     }
   }
   else
@@ -4656,33 +4581,16 @@ void updateIdlePumpControl()
     if (!boilerFullLatch)
     {
       // No pressure and not latched — allow GiCar to run the pump
-      if (pumpBrightness != 255) setPumpBrightness(255);
+      if (pumpShare != 255) setPump(true);
     }
     // If latched and pressure is gone: stay at 0 until the brew ends or the
     // re-arm timeout above releases the latch
   }
 }
 
-void setPressure(float targetValue)
-{
-  int pumpValue;
-  float currentPressure = (getPressure() - 2.2f);
-
-  if (targetValue == 0 || currentPressure > targetValue)
-  {
-    pumpValue = 0;
-  }
-  else
-  {
-    float diff = targetValue - currentPressure;
-    pumpValue = 255 / (1.f + exp(2.f - diff / 0.9f));
-  }
-  setPumpBrightness(pumpValue);
-}
-
 // Holds the pressure by skipping strokes. A plain PI controller on the pressure
-// the display shows, so unlike setPressure() it needs no offset and settles on
-// the target whatever the puck lets through. Gains were chosen on a simulated
+// the display shows, so it needs no offset and settles on the target whatever
+// the puck lets through. Gains were chosen on a simulated
 // machine (test/pump_strokes), not yet tuned on the real one.
 #define STROKE_CONTROL_INTERVAL_MS 40
 #define STROKE_GAIN_PER_BAR   0.6f   // share of full pump per bar of error
@@ -4761,8 +4669,7 @@ static void holdPressure(float bar, float most, float seconds)
 
 void drivePumpByStrokes(float curveValue)
 {
-  // Read on every pass, like setPressure() does: the filter in getPressure()
-  // counts calls, not time.
+  // Read on every pass: the filter in getPressure() counts calls, not time.
   float pressure = getPressure();
 
   if (activeRecipe.pump == PUMP_PERCENT)
@@ -5079,7 +4986,7 @@ void pressureProfile()
     // would switch the pump back on.
     if (shotCutOff)
     {
-      setPumpBrightness(0);
+      setPump(false);
       return;
     }
 
@@ -5101,7 +5008,7 @@ void pressureProfile()
           startPendingObservation(flowRate, pressureNow);
         }
         shotCutOff = true;
-        setPumpBrightness(0);
+        setPump(false);
         writeBrewTimerColour(1535);
         writeSetBarValue(0);
         considerShotTime(brewSecs);
@@ -5114,7 +5021,7 @@ void pressureProfile()
     else if (activeShotSeconds > 0.0f && brewSecs >= activeShotSeconds)
     {
       shotCutOff = true;
-      setPumpBrightness(0);
+      setPump(false);
       writeBrewTimerColour(1535);
       writeSetBarValue(0);
       Serial.print("[SHOT] No scale — stopped at "); Serial.print(activeShotSeconds, 1);
@@ -5129,7 +5036,7 @@ void pressureProfile()
     float totalProfileSeconds = profileTotalSeconds();
     if (totalProfileSeconds <= 0.0f)
     {
-      setPumpBrightness(255);  // No usable curve → full power
+      setPump(true);  // No usable curve → full power
       return;
     }
 
@@ -5144,15 +5051,7 @@ void pressureProfile()
       target = phaseRun.bar;
     }
     writeSetBarValue(pressureToWave(target));
-    if (brewPhaseCount > 0)
-    {
-      // Done above.
-    }
-    else if (activeRecipe.pump == PUMP_DIMMED)
-    {
-      setPressure(target);
-    }
-    else
+    if (brewPhaseCount <= 0)
     {
       drivePumpByStrokes(target);
     }
@@ -5266,13 +5165,13 @@ void brewDetect()
         }
       }
 
-      // Seed dimmer debug counters so the first ZC/s reading is not
+      // Seed pump debug counters so the first ZC/s reading is not
       // inflated by zero-crossings accumulated since boot.
       lastZeroCrossCountDebug = zeroCrossCount;
-      lastDimmerDebugMs = millis();
+      lastPumpDebugMs = millis();
 
       // Enable TRIAC at full power; pressureProfile() adjusts immediately if profiling is enabled
-      setPumpBrightness(255);
+      setPump(true);
     }
   }
   else

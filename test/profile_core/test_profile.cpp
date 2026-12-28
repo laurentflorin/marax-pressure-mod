@@ -255,14 +255,14 @@ int main() {
         "a point moved in time drops it");
   check(fingerprintOf(edited("point,8,9,jump", "point,8,9,ramp")) != original,
         "a jump made a ramp drops it");
-  check(fingerprintOf(timed + "pump,strokes\n") != original, "another way of driving the pump drops it");
-  check(fingerprintOf(timed + "pump,dimmed\n") == original, "...spelling out the usual one does not");
+  check(fingerprintOf(timed + "pump,percent\n") != original, "another way of driving the pump drops it");
+  check(fingerprintOf(timed + "pump,strokes\n") == original, "...spelling out the usual one does not");
 
   std::printf("\nphases\n");
   brewPhaseCount = 0;
   std::string phased = timed + "phase,Fill,12,flow=8,bar>3\r\nphase, Main ,60,flow=3.5,bar=8.6,ramp=60,from=measured\n";
   check(loadFromText(phased) && brewPhaseCount == 2, "two phases next to the curve");
-  check(recipeScratch.pump == PUMP_STROKES, "they switch to pump strokes by themselves");
+  check(recipeScratch.pump == PUMP_STROKES, "they run by pump strokes");
   const BrewPhase &fill = brewPhases[0], &main = brewPhases[1];
   check(!strcmp(fill.name, "Fill") && fill.seconds == 12 && fill.flow == 8 && fill.bar == 0 && fill.flowLeads &&
         fill.endCount == 1 && fill.ends[0].what == 'b' && fill.ends[0].above && fill.ends[0].value == 3, "the first as written");
@@ -270,7 +270,7 @@ int main() {
         main.fromMeasured && main.endCount == 0, "the second as written");
   check(profileTotalSeconds() > 0, "the curve is still there for the preview");
   check(loadFromText(timed + "phase,A,9,bar=9,flow=2\n") && !brewPhases[0].flowLeads, "the one named first leads");
-  check(fingerprintOf(phased) != fingerprintOf(timed + "pump,strokes\n"), "phases drop the remembered time");
+  check(fingerprintOf(phased) != original, "phases drop the remembered time");
   uint32_t withPhases = fingerprintOf(phased);
   std::string other = phased;
   other.replace(other.find("bar>3"), 5, "bar>2");
@@ -286,10 +286,11 @@ int main() {
 
   std::printf("\npump key\n");
   auto pumpOf = [](const std::string &text) { return loadFromText(text) ? (int)recipeScratch.pump : -1; };
-  check(pumpOf(timed) == PUMP_DIMMED, "left out: dimmed, as before");
+  check(pumpOf(timed) == PUMP_STROKES, "left out: strokes");
   check(pumpOf(timed + "pump,strokes\r\n") == PUMP_STROKES, "strokes");
   check(pumpOf(timed + "pump, percent\n") == PUMP_PERCENT, "percent");
-  check(pumpOf(timed + "pump,strokes and more\n") == PUMP_DIMMED, "anything else: dimmed");
+  check(pumpOf(timed + "pump,dimmed\n") == PUMP_STROKES, "dimmed, which is gone: strokes");
+  check(pumpOf(timed + "pump,percent and more\n") == PUMP_STROKES, "anything else: strokes");
   {
     std::ifstream f("test/pump_strokes/pump_test_water.csv");
     std::stringstream text;

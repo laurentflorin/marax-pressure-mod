@@ -16,7 +16,7 @@ static float activeTargetWeight() { return activeRecipe.yield; }
 static void startPhases() { if (brewPhaseCount > 0) { phaseRun.bar = 0.0f; shotRecordPhase("Fill", "lever"); } }
 static void runPhases()
 {
-  setPressure(3.0f);
+  drivePumpByStrokes(3.0f);
   strokeBar = 6.2f;
   pumpFlow = 2.05f;
   pumpedMl += 0.1f;
@@ -132,6 +132,7 @@ int main(int argc, char **argv)
   strcpy(activeRecipe.stem, "ethiopia_guji");
   strcpy(activeRecipe.name, "Ethiopia Guji");
   activeRecipe.yield = 36.0f;
+  activeRecipe.pump = PUMP_STROKES;
   strcpy(activeRecipeText, RECIPE);
   profilePoints[0] = {0, 3, false}; profilePoints[1] = {8, 9, true}; profilePoints[2] = {30, 6, false};
   profilePointCount = 3;
@@ -187,7 +188,7 @@ int main(int argc, char **argv)
   check(tail > 28.0f, "the curve runs on after the pump stopped, until the weight settled");
   check(lastBar < 4.0f && lastBar > 0.0f, "...and shows the pressure falling, not frozen at the cut-off");
   check(logRows() == 1, "one shot, one row in the brew log");
-  check(value(1, "mains") == "-", "no pump strokes in the record of a dimmed shot");
+  check(value(1, "mains") == "200.0,100.0", "the mains signal is in every record: " + value(1, "mains"));
 
   printf("\na shot the lever stops\n");
   testClock = 1798000000;
@@ -204,12 +205,12 @@ int main(int argc, char **argv)
   check(value(3, "stop") == "time" && about(value(3, "stop_s"), 28.0f, 0.1f), "ended by the remembered time");
   check(value(3, "stop_g") == "-" && value(3, "final_g") == "-", "no weights are made up");
   check(value(3, "scale") == "no scale when the lever went up", "and it says why");
-  check(lines(file(3), "s,")[50].back() == ',', "samples leave the weight empty");
+  check(lines(file(3), "s,")[50].find(",,") != std::string::npos, "samples leave the weight empty");
 
   pull(1.3f); run(12); scaleConnected = false; run(20); drop(); run(1);
   check(value(4, "stop") == "time" && value(4, "scale") == "the scale dropped out during the shot", "the scale lost half way");
   s = lines(file(4), "s,");
-  check(s[20].back() != ',' && s[100].back() == ',', "weights up to where it went");
+  check(s[20].find(",,") == std::string::npos && s[100].find(",,") != std::string::npos, "weights up to where it went");
   activeShotSeconds = 0.0f;
 
   printf("\nodd shots\n");
@@ -300,12 +301,10 @@ int main(int argc, char **argv)
   check(lastShotId == 26 && publishedShotCount == 0, "a new card does not reuse old numbers");
   card = kept;
 
-  printf("\na shot by pump strokes\n");
-  activeRecipe.pump = PUMP_STROKES;
+  printf("\nthe pump strokes\n");
   pulseBar = 1.0f;
   pull(1.0f); run(20); drop(); run(8);
   pulseBar = 0.0f;
-  activeRecipe.pump = PUMP_DIMMED;
   check(value(27, "mains") == "200.0,100.0", "edges and crossings per second: " + value(27, "mains"));
   s = lines(file(27), "s,");
   unsigned strokes = 0;
@@ -314,7 +313,6 @@ int main(int argc, char **argv)
   check(fabsf(bar - 8.9f) < 0.02f, "8.4 bar with a 1 bar pulse in every other pass reads as the average: " + s[50]);
 
   printf("\na shot in phases\n");
-  activeRecipe.pump = PUMP_STROKES;
   brewPhaseCount = 2;
   pumpedMl = 0.0f;
   headerWrites = 0;
@@ -324,7 +322,6 @@ int main(int argc, char **argv)
   drop(); run(8);
   pulseBar = 0.0f;
   brewPhaseCount = 0;
-  activeRecipe.pump = PUMP_DIMMED;
   check(headerWrites == 1, "and shows the recipe again after it");
   check(about(value(28, "stop_g"), 35.0f, 0.05f), "the cut-off goes by the average pressure, 6.2 bar here: " + value(28, "stop_g"));
   auto phases = lines(file(28), "p,");

@@ -30,7 +30,7 @@ out = "".join(define(n) for n in """MAX_PATH_LEN RECIPE_NAME_MAX_LEN RECIPE_LINE
     RECIPE_BODY_MAX_LEN RECIPE_GRIND_MAX_LEN MAX_PROFILE_POINTS WEIGHT_STABLE_WINDOW_MS
     WEIGHT_STABLE_THRESHOLD OBSERVATION_MAX_WAIT_MS BREW_WAVEFORM_ID shot_list_topic
     shot_result_topic shot_body_prefix shot_rating_prefix shot_rate_prefix
-    recipe_result_topic PUMP_DIMMED PUMP_STROKES MAX_PHASES
+    recipe_result_topic PUMP_STROKES MAX_PHASES
     PHASE_NAME_MAX_LEN""".split())
 
 out += '#include "stubs.h"\n'
