@@ -413,8 +413,9 @@ int brewPhaseCount = 0;
 #define NEXTION_ADDT_READY_TIMEOUT_MS 200
 #define NEXTION_ADDT_DONE_TIMEOUT_MS 500
 #define WEIGHT_STABLE_WINDOW_MS 2000  // how long weight must be stable before committing observation
-#define WEIGHT_STABLE_THRESHOLD 0.5f  // max increase (g) over stability window
-#define OBSERVATION_MAX_WAIT_MS 5000 // max time to wait for stability after brew stop
+#define WEIGHT_STABLE_THRESHOLD 0.15f // an increase (g) that starts the window again; the scale shows 0.1 g steps
+#define OBSERVATION_MAX_WAIT_MS 10000 // max time to wait for stability after the lever went down
+#define OBSERVATION_LEVER_UP_MAX_MS 60000 // and for the lever to go down after the pump stopped
 // Set when the brew page's target-curve preview has to be (re)drawn: on
 // entering the page, and when the recipe changes while it is open.
 bool brewPreviewNeedsDraw = false;
@@ -579,11 +580,43 @@ float pendingPressAtStop = 0.0f;
 float pendingWeightAtStop = 0.0f;
 float pendingStabilityCheckWeight = 0.0f;
 unsigned long pendingStabilityCheckTime = 0;
+unsigned long pendingLeverUpMs = 0;  // when the lever was last seen up
 int pendingBrewTimeS = 0;
 // The weight in the cup after this shot has been taken. When the weight stops a
 // shot that happens while the lever is still up, and lowering the lever must
 // not start a second observation of the same shot.
 bool shotObserved = false;
+
+// Coffee keeps running once the pump is off: the puck stays under pressure until
+// the lever goes down. How much follows the flow. In the eight coffee shots
+// recorded up to 2026-12-27 it was 2.3 s worth of it, within 1 g, whatever the
+// pressure and the bean. See "Stopping at the yield" in doc/recipes/recipes.md.
+#define STOP_RUN_ON_S 2.3f
+#define STOP_RUN_ON_MIN_G 0.2f
+#define STOP_RUN_ON_MAX_G 8.0f
+// The flow is the slope of a straight line through the last readings. Two
+// neighbouring readings, 0.1 g steps 0.1 s apart, jump by several g/s.
+#define CUP_FLOW_WINDOW_MS 2000
+#define CUP_FLOW_MIN_SPAN_MS 1500
+#define CUP_FLOW_MIN_READINGS 5
+#define CUP_FLOW_MAX_READINGS 64
+
+struct CupReading
+{
+  unsigned long ms;
+  float grams;
+};
+
+CupReading cupReadings[CUP_FLOW_MAX_READINGS];
+int cupReadingCount = 0;
+float cupFlow = NAN;  // g/s into the cup, NAN while there is too little to go by
+
+// Once the weight has stopped the pump, the brew page's header asks for the
+// lever when the cup is this close to the yield: about what still drips after
+// it, plus the hand's delay. A cup that never gets there is not waited for.
+#define LEVER_CUE_BEFORE_G 0.5f
+#define LEVER_CUE_LATEST_MS 8000
+bool leverCueShown = false;
 
 #define BREW_LOG_PATH "/logs/brews.csv"
 #define BREW_LOG_HEADER "timestamp_ms,recipe,actual_weight,target_weight,brew_time_s,flow_rate_at_stop,pressure_at_stop,extra_weight"
@@ -696,6 +729,7 @@ struct ShotRecord
   uint32_t stopMs;
   uint32_t leverMs;
   float stopGrams;        // NAN without the scale
+  float stopFlow;         // g/s the weight stop went by, NAN when it was not the flow
   float finalGrams;       // NAN when it was not weighed
   const char *stop;       // "weight", "time" or "lever"
   const char *doubt;      // why the scale cannot be trusted, or NULL
@@ -808,8 +842,8 @@ unsigned long boilerOverPressureSinceMs = 0;
 unsigned long boilerFullLatchedAtMs = 0;
 // millis() of the last primePressureFilter() call, start of the settle window
 unsigned long pressureFilterPrimedAtMs = 0;
-// Latch: once a brew by recipe has been cut — the weight reached target minus
-// the pressure-dependent offset, or without the scale the remembered time ran
+// Latch: once a brew by recipe has been cut — the weight reached the target minus
+// what still runs into the cup, or without the scale the remembered time ran
 // out — keep the pump off until the brew ends (lever released)
 bool shotCutOff = false;
 volatile uint8_t  pumpShare = 255;       // 0 = off, 255 = full power, between only by strokes
@@ -1593,9 +1627,9 @@ bool nextionWaitForStatus(uint8_t expected, unsigned long timeoutMs)
   return false;
 }
 
-// Weight the pump is cut early by, so the drip-through after the pump stops
-// lands the cup on target. Higher pressure at cut-off means more liquid still
-// in the puck/group, hence a bigger offset. Bands are hard coded (bar → g).
+// What still runs into the cup after the pump stops, judged by the pressure
+// alone. Only for when the flow is not known: it comes out 1-5 g short. Bands
+// are hard coded (bar → g).
 float weightStopOffset(float pressure)
 {
   if (pressure < 3.5f) return 0.2f;
@@ -1604,6 +1638,59 @@ float weightStopOffset(float pressure)
   if (pressure < 6.5f) return 1.0f;
   if (pressure < 7.5f) return 1.5f;
   return 2.0f;
+}
+
+// Weight the pump is cut early by, so that what still runs into the cup lands
+// it on target.
+float weightRunOn(float pressure)
+{
+  if (isnan(cupFlow))
+  {
+    return weightStopOffset(pressure);
+  }
+  return constrain(STOP_RUN_ON_S * cupFlow, STOP_RUN_ON_MIN_G, STOP_RUN_ON_MAX_G);
+}
+
+// One more reading for the flow into the cup. After a jump — the cup was
+// bumped — the readings before it say nothing about the flow.
+static void noteCupFlow(unsigned long nowMs, float grams, bool jumped)
+{
+  int drop = jumped ? cupReadingCount : 0;
+  while (drop < cupReadingCount && nowMs - cupReadings[drop].ms > CUP_FLOW_WINDOW_MS)
+  {
+    drop++;
+  }
+  if (cupReadingCount - drop >= CUP_FLOW_MAX_READINGS)
+  {
+    drop++;
+  }
+  cupReadingCount -= drop;
+  memmove(cupReadings, cupReadings + drop, cupReadingCount * sizeof(CupReading));
+  cupReadings[cupReadingCount++] = { nowMs, grams };
+
+  cupFlow = NAN;
+  if (cupReadingCount < CUP_FLOW_MIN_READINGS || nowMs - cupReadings[0].ms < CUP_FLOW_MIN_SPAN_MS)
+  {
+    return;
+  }
+
+  // Least squares, in seconds and grams from the oldest reading.
+  float meanS = 0.0f, meanG = 0.0f;
+  for (int i = 0; i < cupReadingCount; i++)
+  {
+    meanS += (cupReadings[i].ms - cupReadings[0].ms) / 1000.0f;
+    meanG += cupReadings[i].grams - cupReadings[0].grams;
+  }
+  meanS /= cupReadingCount;
+  meanG /= cupReadingCount;
+  float along = 0.0f, spread = 0.0f;
+  for (int i = 0; i < cupReadingCount; i++)
+  {
+    float dS = (cupReadings[i].ms - cupReadings[0].ms) / 1000.0f - meanS;
+    along += dS * (cupReadings[i].grams - cupReadings[0].grams - meanG);
+    spread += dS * dS;
+  }
+  cupFlow = max(0.0f, along / spread);
 }
 
 // Parses one curve line of a recipe:
@@ -2629,6 +2716,8 @@ uint32_t recipeShotFingerprint()
   fingerprint = fingerprint * 31u + (uint32_t)(activeRecipe.temp + 1);
   fingerprint = fingerprint * 31u + profileSegmentSignature();
   fingerprint = fingerprint * 31u + activeRecipe.pump;
+  // A time measured with another stop rule ends at another weight.
+  fingerprint = fingerprint * 31u + (uint32_t)(STOP_RUN_ON_S * 10.0f);
   for (int i = 0; i < brewPhaseCount; i++)
   {
     const BrewPhase &phase = brewPhases[i];
@@ -2705,6 +2794,8 @@ void startShotEvidence()
   shotTimeDoubt = NULL;
   shotLastSampleMs = lastWeightTime;
   shotLastSampleWeight = currentWeight;
+  cupReadingCount = 0;
+  cupFlow = NAN;
 
   if (!scaleConnected || lastWeightTime == 0)
   {
@@ -2721,8 +2812,10 @@ void noteShotWeight(unsigned long nowMs, float weight)
 {
   unsigned long gapMs = nowMs - shotLastSampleMs;
   float step = weight - shotLastSampleWeight;
+  bool jumped = fabsf(step) > SHOT_TIME_MAX_FLOW_GPS * gapMs / 1000.0f + SHOT_TIME_WEIGHT_JITTER_G;
   shotLastSampleMs = nowMs;
   shotLastSampleWeight = weight;
+  noteCupFlow(nowMs, weight, jumped);
 
   if (shotTimeDoubt != NULL)
   {
@@ -2733,7 +2826,7 @@ void noteShotWeight(unsigned long nowMs, float weight)
   {
     shotTimeDoubt = "the scale went quiet during the shot";
   }
-  else if (fabsf(step) > SHOT_TIME_MAX_FLOW_GPS * gapMs / 1000.0f + SHOT_TIME_WEIGHT_JITTER_G)
+  else if (jumped)
   {
     shotTimeDoubt = "the weight jumped faster than coffee flows";
   }
@@ -2815,6 +2908,7 @@ void startPendingObservation(float flowAtStop, float pressAtStop)
   pendingWeightAtStop = currentWeight;
   pendingStabilityCheckWeight = currentWeight;
   pendingStabilityCheckTime = now;
+  pendingLeverUpMs = now;
   pendingBrewTimeS = (int)((now - activeBrewingStart) / 1000);
 }
 
@@ -2826,8 +2920,8 @@ void finalizePendingObservation(float finalWeight, bool settled)
 
   float extraWeight = finalWeight - pendingWeightAtStop;
 
-  // Log the shot so the hard-coded pressure/offset table can be checked
-  // against what actually landed in the cup.
+  // Log the shot so STOP_RUN_ON_S can be checked against what actually landed
+  // in the cup.
   saveBrewLog(finalWeight, pendingBrewTimeS, pendingFlowAtStop, pendingPressAtStop, extraWeight);
 }
 
@@ -2949,6 +3043,7 @@ void shotRecordStart()
   record->stopMs = 0;
   record->leverMs = 0;
   record->stopGrams = NAN;
+  record->stopFlow = NAN;
   record->finalGrams = NAN;
   record->stop = NULL;
   record->doubt = NULL;
@@ -3043,6 +3138,7 @@ void shotRecordStop(const char *reason)
   currentShot->stopMs = millis() - currentShot->startMs;
   currentShot->pumpedMl = currentShot->pump == PUMP_STROKES ? pumpedMl : 0.0f;
   currentShot->stopGrams = scaleHasWeight() ? currentWeight : NAN;
+  currentShot->stopFlow = strcmp(reason, "weight") == 0 ? cupFlow : NAN;
   currentShot->doubt = shotTimeDoubt;
   if (shotTimeDoubt == NULL && !scaleHasWeight())
   {
@@ -3144,6 +3240,11 @@ static bool writeShotRecord(const char *path, uint32_t id, const ShotRecord &rec
   if (!isnan(record.stopGrams))
   {
     snprintf(line, sizeof(line), "stop_g,%.2f\n", record.stopGrams);
+    put(line);
+  }
+  if (!isnan(record.stopFlow))
+  {
+    snprintf(line, sizeof(line), "stop_flow,%.2f\n", record.stopFlow);
     put(line);
   }
   snprintf(line, sizeof(line), "lever_s,%.1f\n", record.leverMs / 1000.0f);
@@ -4166,6 +4267,8 @@ void updateScale()
   }
 }
 
+// Waits for the cup of the last shot to settle. The puck is under pressure until
+// the lever goes down, so the wait for a steady weight only begins there.
 void checkPendingObservation()
 {
   if (!pendingObservation)
@@ -4173,28 +4276,44 @@ void checkPendingObservation()
     return;
   }
   unsigned long now = millis();
-  if (now - pendingObsTime >= OBSERVATION_MAX_WAIT_MS)
+  float rise = currentWeight - pendingStabilityCheckWeight;
+
+  if (rise < -SHOT_CUP_TAKEN_G)
   {
-    // Timeout reached with unstable weight: keep the brew record using the
-    // current reading as finalWeight.
-    finalizePendingObservation(currentWeight, false);
+    // The cup is gone, or the scale was tared. What it held just before counts.
+    finalizePendingObservation(pendingStabilityCheckWeight, false);
     return;
   }
-
-  if (now - pendingStabilityCheckTime < WEIGHT_STABLE_WINDOW_MS)
+  if (rise >= WEIGHT_STABLE_THRESHOLD)
   {
-    return;
-  }
-
-  if (currentWeight - pendingStabilityCheckWeight >= WEIGHT_STABLE_THRESHOLD)
-  {
-    pendingStabilityCheckWeight = currentWeight;
+    // More than this at once is not coffee but a hand about to take the cup.
+    if (rise < SHOT_CUP_TAKEN_G)
+    {
+      pendingStabilityCheckWeight = currentWeight;
+    }
     pendingStabilityCheckTime = now;
+  }
+
+  if (brewActive)
+  {
+    pendingLeverUpMs = now;
+    pendingStabilityCheckTime = now;
+    if (now - pendingObsTime >= OBSERVATION_LEVER_UP_MAX_MS)
+    {
+      finalizePendingObservation(currentWeight, false);
+    }
     return;
   }
 
-  // Stable within the configured window: accept this as the final weight.
-  finalizePendingObservation(currentWeight, true);
+  if (now - pendingStabilityCheckTime >= WEIGHT_STABLE_WINDOW_MS)
+  {
+    finalizePendingObservation(currentWeight, true);
+  }
+  else if (now - pendingLeverUpMs >= OBSERVATION_MAX_WAIT_MS)
+  {
+    // Still dripping: keep the record with the reading there is.
+    finalizePendingObservation(currentWeight, false);
+  }
 }
 
 // Gets "live" Info during brew
@@ -4965,6 +5084,24 @@ bool drawTargetProfilePreview()
   return true;
 }
 
+// The weight has stopped the pump. Asks for the lever once the cup is nearly
+// full: what comes until it goes down is what the stop cannot foresee.
+static void cueLeverDown()
+{
+  if (leverCueShown || !pendingObservation)
+  {
+    return;
+  }
+  if (currentWeight < activeTargetWeight() - LEVER_CUE_BEFORE_G &&
+      millis() - pendingObsTime < LEVER_CUE_LATEST_MS)
+  {
+    return;
+  }
+  leverCueShown = true;
+  // The brew page's header, until the lever goes down.
+  sendNextionCommand("profileMode.txt=\"Lever down\"");
+}
+
 void pressureProfile()
 {
   // Without a recipe in charge the pump stays at the full power brewDetect()
@@ -4981,12 +5118,13 @@ void pressureProfile()
         lastWeightTime > 0;
 
     // Cut-off latch: once the shot has been cut, keep the pump off for the
-    // rest of this brew. Without this latch the pressure drop after the pump
-    // stops would shrink the offset again, and the profile segments below
+    // rest of this brew. Without this latch the flow dropping after the pump
+    // stops would shrink the run-on again, and the profile segments below
     // would switch the pump back on.
     if (shotCutOff)
     {
       setPump(false);
+      cueLeverDown();
       return;
     }
 
@@ -5000,12 +5138,12 @@ void pressureProfile()
         // Without the pulse of a single stroke, which would pick the next band.
         pressureNow = strokeBar;
       }
-      if (currentWeight >= targetWeight - weightStopOffset(pressureNow))
+      float runOn = weightRunOn(pressureNow);
+      if (currentWeight >= targetWeight - runOn)
       {
-        // Start stability window from the exact moment target stop is triggered.
         if (!pendingObservation)
         {
-          startPendingObservation(flowRate, pressureNow);
+          startPendingObservation(isnan(cupFlow) ? flowRate : cupFlow, pressureNow);
         }
         shotCutOff = true;
         setPump(false);
@@ -5013,6 +5151,9 @@ void pressureProfile()
         writeSetBarValue(0);
         considerShotTime(brewSecs);
         shotRecordStop("weight");
+        Serial.print("[SHOT] Pump off at "); Serial.print(currentWeight, 1);
+        Serial.print(" g, "); Serial.print(runOn, 1);
+        Serial.println(isnan(cupFlow) ? " g to come, by the pressure" : " g to come, by the flow");
         return;
       }
     }
@@ -5143,6 +5284,7 @@ void brewDetect()
       brewActive = true;
       shotCutOff = false;  // Fresh brew — clear the cut-off latch
       shotObserved = false;
+      leverCueShown = false;
       resetStrokeControl();
       // The shot before may still have been settling. What the scale shows from
       // here on is not its weight.
@@ -5187,9 +5329,9 @@ void brewDetect()
     if (wasBrewing)
     {
       shotRecordLeverDown();
-      if (brewPhaseCount > 0)
+      if (brewPhaseCount > 0 || leverCueShown)
       {
-        updateBrewHeader();       // It showed the phases
+        updateBrewHeader();       // It showed the phases, or asked for the lever
       }
       shotCutOff = false;         // Clear cut-off latch for next brew
       resumeIdleBoilerFill();     // Unlock idle control and hand full pump control back to GiCar

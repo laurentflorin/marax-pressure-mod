@@ -28,7 +28,7 @@ def define(name):
 
 out = "".join(define(n) for n in """MAX_PATH_LEN RECIPE_NAME_MAX_LEN RECIPE_LINE_MAX_LEN
     RECIPE_BODY_MAX_LEN RECIPE_GRIND_MAX_LEN MAX_PROFILE_POINTS WEIGHT_STABLE_WINDOW_MS
-    WEIGHT_STABLE_THRESHOLD OBSERVATION_MAX_WAIT_MS BREW_WAVEFORM_ID shot_list_topic
+    WEIGHT_STABLE_THRESHOLD OBSERVATION_MAX_WAIT_MS OBSERVATION_LEVER_UP_MAX_MS BREW_WAVEFORM_ID shot_list_topic
     shot_result_topic shot_body_prefix shot_rating_prefix shot_rate_prefix
     recipe_result_topic PUMP_STROKES MAX_PHASES
     PHASE_NAME_MAX_LEN""".split())
@@ -41,7 +41,7 @@ out += define("BREW_LOG_PATH") + define("BREW_LOG_HEADER")
 out += span("#define SHOT_TIME_MIN_SECONDS", "float shotTimeToRemember")
 out += span('#define SHOT_DIR', "uint32_t shotClearFrom")
 
-functions = """readSdTextFile writeSdTextFile weightStopOffset profileTotalSeconds
+functions = """readSdTextFile writeSdTextFile weightStopOffset weightRunOn noteCupFlow cueLeverDown profileTotalSeconds
     profileTargetPressureAt startShotEvidence noteShotWeight shotTimeRejection considerShotTime
     startPendingObservation finalizePendingObservation ensureBrewLogHeader saveBrewLog
     scaleHasWeight shotRecordReady shotRecordStart shotRecordSample shotRecordPhase shotRecordStop

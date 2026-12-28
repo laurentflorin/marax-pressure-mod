@@ -12,6 +12,8 @@
 #include <vector>
 
 using std::isnan;
+using std::max;
+template <typename T> T constrain(T v, T lo, T hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 class String
 {
@@ -58,7 +60,8 @@ static void drivePumpByStrokes(float bar) { strokeBar = getPressure(); pumpShare
 static void startPhases();
 static void runPhases();
 static int headerWrites = 0;
-static void updateBrewHeader() { headerWrites++; }
+static std::string header = "Ethiopia Guji";
+static void updateBrewHeader() { headerWrites++; header = "Ethiopia Guji"; }
 
 // ── SD card ───────────────────────────────────────────────────────────────
 static std::map<std::string, std::string> card;
@@ -187,7 +190,10 @@ static float activeTargetWeight();
 static bool recipeInCharge() { return recipeModeEnabled; }
 static void saveRememberedShotTime() {}
 static void resumeIdleBoilerFill() { pumpShare = 255; }
-static void sendNextionCommand(const String &) {}
+static void sendNextionCommand(const String &command)
+{
+  if (command.s.rfind("profileMode.txt=\"", 0) == 0) header = command.s.substr(17, command.s.size() - 18);
+}
 static void writeRecipePanel() {}
 static void writeBrewButtonPicture(int) {}
 static void writeBrewTimerColour(uint32_t) {}

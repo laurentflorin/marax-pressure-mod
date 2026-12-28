@@ -195,7 +195,8 @@ lever, and the header names the recipe.
   there, or *No recipe selected* / *Brew by recipe off*. With no scale
   connected it adds the time that will end the shot, as in *Ethiopia Guji
   (27 s)*, so give `profileMode` and the global `profileModetxt` a `txt_maxl`
-  of at least 40: a 31-character name plus the time.
+  of at least 40: a 31-character name plus the time. During a shot it shows the
+  phase, and *Lever down* when the cup is nearly full.
 - **Narrow the waveform `s0` from 350 to 300 px** and move it to x 32 (its axis
   labels to the left of it), which frees x 344–472 for the panel. The firmware
   now draws the curve preview 300 samples wide (`BREW_WAVEFORM_WIDTH`); with

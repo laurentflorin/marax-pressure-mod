@@ -31,12 +31,17 @@ def span(start_marker, end_marker):
 
 # The thresholds and the evidence state are the thing under test, so they are
 # lifted from the sketch rather than restated here.
-state = span("#define SHOT_TIME_MIN_SECONDS", "float shotTimeToRemember")
+state = (span("#define SHOT_TIME_MIN_SECONDS", "float shotTimeToRemember")
+         + span("#define STOP_RUN_ON_S", "float cupFlow"))
 
 prelude = '''#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <cmath>
+#include <algorithm>
+using std::isnan;
+using std::max;
+template <typename T> T constrain(T v, T lo, T hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 // ── Sketch state the checks read ──────────────────────────────────────────
 // The test sets the scale up directly; nothing else is touched.
@@ -49,6 +54,9 @@ out = sys.argv[1]
 io.open(out, "w", encoding="utf-8").write(
     prelude + "\n" + state + "\n"
     + grab(r"^void startShotEvidence")
+    + grab(r"^float weightStopOffset")
+    + grab(r"^float weightRunOn")
+    + grab(r"^static void noteCupFlow")
     + grab(r"^void noteShotWeight")
     + grab(r"^const char \*shotTimeRejection"))
 print("extracted the shot-time checks out of the sketch")

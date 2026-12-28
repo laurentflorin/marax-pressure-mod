@@ -46,6 +46,30 @@ that is a request to brew by it.
 
 The selected recipe and the switch both survive a power cycle.
 
+### Stopping at the yield
+
+Coffee keeps running after the pump stops: the puck stays under pressure until
+the lever goes down. So the pump stops early, by what is still to come:
+
+> grams to come = 2.3 s x flow into the cup
+
+The flow is measured by the scale over the last two seconds. The 2.3 s
+(`STOP_RUN_ON_S`) come from the eight coffee shots recorded up to 2026-12-27,
+0.6-2.3 g/s, two beans. Worked out on those shots, the rule ends within 1 g of the
+yield. At most 8 g are taken off.
+
+Without a usable flow, right after a bump or while the scale's stream is too
+thin, the pressure decides instead: 0.2 g early below 3.5 bar, up to 2 g from
+7.5 bar. That is less than what usually comes.
+
+**Lower the lever when the header says *Lever down*.** It shows once the cup is
+0.5 g short of the yield, or 8 s after the pump stopped. What runs until the
+lever is down is the part the stop cannot foresee: a second more or less is a
+few tenths of a gram.
+
+To check the rule, compare `stop_flow`, `stop_g` and `final_g` in the
+[shot records](shots.md).
+
 ### Without the scale
 
 With the scale connected, the weight always ends the shot. Without it the
@@ -76,7 +100,8 @@ after the pump stops is fine. The serial log says which check ruled a shot
 out (`[SHOT] Not remembering 6.2s for 'House blend': too short to be a real
 shot`) and when a time is kept.
 
-The time belongs to the recipe as it was measured. Editing anything but the
+The time belongs to the recipe as it was measured, and to the stop rule: a
+firmware with another `STOP_RUN_ON_S` times every recipe again. Editing anything but the
 name — yield, dose, grind, temperature or the curve — leaves the recipe without
 a time until the scale has stopped a shot of it again; changing it back
 restores the old one. Deleting a recipe forgets its time. Times are kept in the
